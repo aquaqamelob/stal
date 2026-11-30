@@ -79,14 +79,9 @@ tests/test_pilka.py
 Ten sam zestaw co `stal-final.ipynb`: Python 3.7, torch 1.13 cu116, YOLOX-X (SportsMOT), OSNet ReID,
 poprawka pustych wycinków. Link: https://colab.research.google.com/github/aquaqamelob/stal/blob/main/notebooks/mot.ipynb
 
-**Cache na Dysku** (pierwsza sesja ~10–15 min i ~2.5 GB, kolejne ~2–3 min bez pobierania):
-
-| co | gdzie |
-|---|---|
-| paczki .deb python3.7, get-pip | `MyDrive/stal/cache/mot37/apt/`, `get-pip-3.7.py` |
-| koła pip (torch, zbudowane cython_bbox i torchreid) + dokładne wersje | `cache/mot37/wheels37/`, `freeze37.txt` |
-| Deep-EIoU (klon + commit) | `cache/mot37/deep-eiou.tgz`, `deep-eiou_commit.txt` |
-| wagi YOLOX / ReID, dodatkowy plik z gdown | `MyDrive/stal/weights/`, `cache/mot37/dodatkowy/` |
+**Instalacja**: Twoje komendy z `stal-final.ipynb` 1:1 (`mot37/instaluj_py37.sh`). Pobrane paczki zostają na Dysku:
+`MyDrive/stal/cache/mot37/pip` i `apt` (torch, zbudowane cython_bbox/torchreid), `deep-eiou.tgz` (klon + commit),
+wagi w `MyDrive/stal/weights/`. Kolejne sesje nie ściągają ich od nowa.
 
 **Co robi homografia** (`mot37/stal_boisko.py`, bez zmian w plikach Deep-EIoU):
 
