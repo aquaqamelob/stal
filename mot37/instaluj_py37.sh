@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # instaluj_py37.sh CACHE DEEP_EIOU_DIR
 #
-# DOKLADNIE komendy z Twojego dzialajacego notatnika (stal-final.ipynb), w tej samej kolejnosci.
+# Komendy z Twojego dzialajacego notatnika (stal-final.ipynb); kolejnosc jak przy jego DRUGIM przejsciu
+# (cython_bbox po requirements.txt — inaczej nie ma numpy/Cython do kompilacji).
 # Jedyna roznica: pip i apt trzymaja pobrane (i raz zbudowane, np. cython_bbox, torchreid) paczki
 # na Dysku w CACHE/pip i CACHE/apt — kolejna sesja nie sciaga torcha (~2 GB) od nowa.
 # Konczy sie bledem, jesli ktorys krok nie wyszedl (zeby notatnik sie zatrzymal).
@@ -23,13 +24,16 @@ ETAP="torch 1.13 cu116"; echo "== $ETAP"
 python3.7 -m pip install torch==1.13.0+cu116 torchvision==0.14.0+cu116 \
   torchaudio==0.13.0 --index-url https://download.pytorch.org/whl/cu116
 
-ETAP="cython_bbox"; echo "== $ETAP"
-python3.7 -m pip install cython_bbox
 ETAP="gdown"; echo "== $ETAP"
 python3.7 -m pip install gdown
 
 ETAP="reid/requirements.txt"; echo "== $ETAP"
 (cd "$DEEP/reid" && python3.7 -m pip install -r requirements.txt)
+
+# cython_bbox PO requirements: jego setup.py potrzebuje juz zainstalowanych numpy i Cython (przychodza
+# z requirements.txt). W Twoim notatniku pierwsza proba padala i dzialalo dopiero przy powtorce bloku.
+ETAP="cython_bbox"; echo "== $ETAP"
+python3.7 -m pip install cython_bbox
 
 ETAP="torchreid (deep-person-reid master)"; echo "== $ETAP"
 python3.7 -m pip install https://github.com/KaiyangZhou/deep-person-reid/archive/master.zip
