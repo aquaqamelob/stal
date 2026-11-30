@@ -27,8 +27,11 @@ python3.7 -m pip install torch==1.13.0+cu116 torchvision==0.14.0+cu116 \
 ETAP="gdown"; echo "== $ETAP"
 python3.7 -m pip install gdown
 
+# --ignore-installed: python3.7 widzi pakiety systemowe Debiana (np. numpy 1.26 dla Pythona systemowego),
+# ktorych pip nie umie odinstalowac. Instalujemy obok (do /usr/local/lib/python3.7, ktory jest wczesniej
+# na sciezce), zamiast podmieniac systemowe.
 ETAP="reid/requirements.txt"; echo "== $ETAP"
-(cd "$DEEP/reid" && python3.7 -m pip install -r requirements.txt)
+(cd "$DEEP/reid" && python3.7 -m pip install --ignore-installed -r requirements.txt)
 
 # cython_bbox PO requirements: jego setup.py potrzebuje juz zainstalowanych numpy i Cython (przychodza
 # z requirements.txt). W Twoim notatniku pierwsza proba padala i dzialalo dopiero przy powtorce bloku.
