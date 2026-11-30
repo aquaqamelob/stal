@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 
-def wersja(modul):
+def wersja_modulu(modul):
     r = subprocess.run([sys.executable, "-c", f"import {modul}; print({modul}.__version__)"],
                        capture_output=True, text=True)
     return r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
@@ -43,20 +43,20 @@ def przypnij(pakiet, modul, katalog, wersja=None):
         cel = wersja
         plik.parent.mkdir(parents=True, exist_ok=True)
         plik.write_text(wersja + "\n")
-    jest = wersja(modul)
+    jest = wersja_modulu(modul)
     if cel and jest == cel:
         print(f"[wersje] {pakiet} {jest} (przypiety)")
         return jest
     if cel:
         print(f"[wersje] instaluje {pakiet}=={cel} (zapisany na Dysku; jest: {jest})")
-        if _pip(f"{pakiet}=={cel}") and wersja(modul) == cel:
+        if _pip(f"{pakiet}=={cel}") and wersja_modulu(modul) == cel:
             _ostrzez_import(modul)
             return cel
         print(f"[wersje] UWAGA: nie da sie zainstalowac {pakiet}=={cel} — biore najnowszy; "
               "pliki .engine zbuduja sie raz od nowa")
     if not jest or cel:
         _pip("-U", pakiet)
-        jest = wersja(modul)
+        jest = wersja_modulu(modul)
     if not jest:
         raise SystemExit(f"Nie udalo sie zainstalowac {pakiet}")
     plik.parent.mkdir(parents=True, exist_ok=True)
