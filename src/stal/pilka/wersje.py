@@ -7,6 +7,10 @@ Rozwiazanie: przy pierwszej instalacji zapisujemy wersje do <katalog>/<modul>_we
 sesja instaluje DOKLADNIE te wersje. Gdy sie nie da (np. nowy Python w Colabie), instalujemy najnowsza,
 nadpisujemy plik i engine zbuduje sie raz od nowa (klucz engine zawiera wersje TRT, wiec nic sie nie pomiesza).
 
+TensorRT 11 usunal przelacznik FP16: Ultralytics robi wtedy FP16 przez NVIDIA ModelOpt AutoCast, ktory
+puszcza CALY model w ONNX Runtime na CPU z cala partia — duzy model (np. YOLO26x-p2) zjada caly RAM
+(crash na T4). Dlatego notatnik wymusza TensorRT 10.x, gdzie FP16 to zwykla flaga budowania.
+
 Celowo bez importu torch/tensorrt w tym procesie: wersje sprawdzamy w podprocesie, zeby zainstalowac
 wlasciwa ZANIM cokolwiek ja zaimportuje.
 """
@@ -29,10 +33,16 @@ def _pip(*args):
     return r.returncode == 0
 
 
-def przypnij(pakiet, modul, katalog):
-    """Instaluje <pakiet> w wersji zapisanej w <katalog>/<modul>_wersja.txt (albo najnowszy i zapisuje)."""
+def przypnij(pakiet, modul, katalog, wersja=None):
+    """Instaluje <pakiet> w wersji zapisanej w <katalog>/<modul>_wersja.txt (albo najnowszy i zapisuje).
+    wersja= wymusza konkretna wersje (i zapisuje ja jako przypieta)."""
     plik = Path(katalog) / f"{modul}_wersja.txt"
     cel = plik.read_text().strip() if plik.exists() else None
+    if wersja and cel != wersja:
+        print(f"[wersje] {pakiet}: wymuszona wersja {wersja} (na Dysku bylo: {cel})")
+        cel = wersja
+        plik.parent.mkdir(parents=True, exist_ok=True)
+        plik.write_text(wersja + "\n")
     jest = wersja(modul)
     if cel and jest == cel:
         print(f"[wersje] {pakiet} {jest} (przypiety)")

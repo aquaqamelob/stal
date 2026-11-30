@@ -20,12 +20,18 @@ from stal.pilka.homografia import Homografia
 
 ## `.engine` — raz na kartę, potem z Dysku
 
-`MyDrive/stal/ball_model/engines/ball_<sha wag>_<GPU>_<sm>_trt<wersja>_s640_b32_fp16.engine` (+ `.json`).
+`MyDrive/stal/ball_model/engines/ball_<sha wag>_<GPU>_<sm>_trt<wersja>_s832x1440_b4_fp16.engine` (+ `.json`).
+
+Domyślny tryb `caly`: cała klatka w skali treningu modelu, bez pustych pasów (`ball.pt` uczony na imgsz 1440,
+film 1920x1080 -> wejście 832x1440). Tryb `kafelki` (pełna rozdzielczość, 640) zostaje dla modeli uczonych na wycinkach.
 - Ta sama karta, te same wagi, ten sam TensorRT → plik z Dysku, zero budowania.
 - Inna karta → buduje się jej własny plik obok (raz). Nowe `ball.pt` → nowy skrót → nowy plik.
 - `tensorrt_wersja.txt` i `ultralytics_wersja.txt` w tym samym folderze przypinają wersje: każda sesja
   instaluje dokładnie tę wersję, z którą zbudowano engine (Colab sam podbija pakiety, a engine
   z innej wersji TRT się nie wczyta).
+- **TensorRT 10.x, nie 11.** TRT 11 usunął flagę FP16 i Ultralytics robi wtedy FP16 przez NVIDIA ModelOpt,
+  który puszcza cały model w ONNX Runtime na CPU z całą partią — przy YOLO26x-p2 zjada cały RAM (crash na T4).
+  Notatnik wymusza `TRT_WERSJA = '10.16.1.11'`.
 - `.json` przy engine: GPU, wersje, czas budowy, wynik kontroli „engine vs .pt” (komórka 4).
 
 ## Co homografia daje piłce (`stal/pilka/tor.py`)

@@ -183,7 +183,8 @@ def wykryj(video, out, det, kawalek_s=60, partia=16, max_s=0, device="cuda", naz
                          kawalek_klatek=kaw, detektor=det.opis()))
     gotowe = sum((kdir / f"k_{i:05d}.npz").exists() for i in range(n_kaw))
     print(f"[detekcja] {n} klatek ({n / cz.fps / 60:.1f} min) {cz.W}x{cz.H} @ {cz.fps:.2f} | "
-          f"{n_kaw} kawalkow po {kawalek_s:.0f} s, gotowych {gotowe} | tryb {det.tryb} {det.S}px", flush=True)
+          f"{n_kaw} kawalkow po {kawalek_s:.0f} s, gotowych {gotowe} | tryb {det.tryb} {det.opis()['imgsz']}",
+          flush=True)
 
     czasy, klatki_teraz, t0 = Czasy(device.startswith("cuda")), 0, time.time()
     for k in range(n_kaw):

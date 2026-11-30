@@ -13,8 +13,8 @@ Tryby
   kafelki  klatka w PELNEJ rozdzielczosci cieta na kafelki imgsz x imgsz z zakladka (pilka ma kilka px;
            po zmniejszeniu calej klatki 1080p do 640 znika). Ramki dotykajace wewnetrznej krawedzi kafelka
            sa wyrzucane (obiekt uciety — caly jest w sasiednim kafelku), duplikaty z zakladek scala NMS.
-  caly     letterbox calej klatki do imgsz x imgsz (jak Ultralytics). Lepszy, jesli model byl uczony na
-           calych klatkach w duzym imgsz (np. 1280) — sprawdz train_args w ball.pt (komorka w notatniku).
+  caly     letterbox calej klatki do (h, w) — domyslnie prostokat w skali treningu (1920x1080 przy
+           imgsz=1440 -> 832x1440). Wlasciwy, gdy model byl uczony na calych klatkach (train_args w ball.pt).
 """
 
 import hashlib
@@ -104,8 +104,10 @@ def opis_gpu():
 def klucz_silnika(pt, imgsz, partia, half):
     import tensorrt
     gpu, sm = opis_gpu()
+    h, w = hw(imgsz)
+    s = f"{h}" if h == w else f"{h}x{w}"
     return (f"{Path(pt).stem}_{sha256_pliku(pt)[:10]}_{gpu}_{sm}_trt{tensorrt.__version__}"
-            f"_s{imgsz}_b{partia}_{'fp16' if half else 'fp32'}")
+            f"_s{s}_b{partia}_{'fp16' if half else 'fp32'}")
 
 
 def silnik(pt, katalog, imgsz, partia, half=True):
@@ -123,14 +125,14 @@ def silnik(pt, katalog, imgsz, partia, half=True):
     with tempfile.TemporaryDirectory() as tmp:          # export pisze obok .pt — nie na Dysku
         lok = Path(tmp) / Path(pt).name
         shutil.copyfile(pt, lok)
-        wyj = YOLO(str(lok)).export(format="engine", imgsz=imgsz, batch=partia, dynamic=False, device=0,
-                                    verbose=False, **precyzja(half))
+        wyj = YOLO(str(lok)).export(format="engine", imgsz=list(hw(imgsz)), batch=partia, dynamic=False,
+                                    device=0, verbose=False, **precyzja(half))
         kopiuj_atomowo(wyj, cel)
     gpu, sm = opis_gpu()
     zapisz_json(cel.with_suffix(".json"), dict(
         engine=cel.name, pt=str(pt), pt_sha256=sha256_pliku(pt), gpu=torch.cuda.get_device_name(0), sm=sm,
         tensorrt=tensorrt.__version__, ultralytics=ultralytics.__version__, torch=torch.__version__,
-        cuda=torch.version.cuda, imgsz=imgsz, partia=partia, half=half,
+        cuda=torch.version.cuda, imgsz=list(hw(imgsz)), partia=partia, half=half,
         zbudowano=time.strftime("%Y-%m-%d %H:%M:%S"), budowa_s=round(time.time() - t)))
     print(f"[silnik] gotowe w {time.time() - t:.0f} s -> {cel}")
     return cel
@@ -157,6 +159,7 @@ class BackendYolo:
     def __init__(self, sciezka, imgsz, conf, klasy=None, half=True, max_det=10):
         from ultralytics import YOLO
         self.model = YOLO(str(sciezka), task="detect")
+        imgsz = list(hw(imgsz))
         self.imgsz, self.conf, self.klasy, self.max_det = imgsz, conf, klasy, max_det
         self.prec = precyzja(half) if str(sciezka).endswith(".pt") else {}   # .engine: precyzja z pliku
         self.plik = str(sciezka)
@@ -170,16 +173,31 @@ class BackendYolo:
 # ============================================================
 # Przygotowanie obrazu na GPU
 # ============================================================
+def hw(S):
+    """imgsz jako (wysokosc, szerokosc): 1280 -> (1280, 1280), (832, 1440) -> (832, 1440)."""
+    return (int(S), int(S)) if isinstance(S, (int, float)) else (int(S[0]), int(S[1]))
+
+
+def rozmiar_prostokatny(imgsz_trening, W, H, krok=32):
+    """Wejscie dla calej klatki w skali treningu, bez pustych pasow: dluzszy bok = imgsz treningu,
+    krotszy zaokraglony w gore do wielokrotnosci 32. 1920x1080 przy 1440 -> (832, 1440): ~42% mniej
+    obliczen niz kwadrat 1440x1440, ta sama skala pilki co w treningu."""
+    r = imgsz_trening / max(W, H)
+    up = lambda v: int(-(-round(v * r) // krok) * krok)   # noqa: E731
+    return up(H), up(W)
+
+
 def letterbox(x, S, dtype):
-    """uint8 [b,3,H,W] -> (float [b,3,S,S], r, px, py); oryginal = (wejscie - pad) / r."""
+    """uint8 [b,3,H,W] -> (float [b,3,Sh,Sw], r, px, py); oryginal = (wejscie - pad) / r."""
     b, _, H, W = x.shape
-    r = min(S / H, S / W)
+    Sh, Sw = hw(S)
+    r = min(Sh / H, Sw / W)
     nh, nw = round(H * r), round(W * r)
     y = x.to(dtype).div_(255.0)
     if (nh, nw) != (H, W):
         y = F.interpolate(y, size=(nh, nw), mode="bilinear", align_corners=False)
-    py, px = (S - nh) // 2, (S - nw) // 2
-    out = torch.full((b, 3, S, S), 114 / 255.0, dtype=dtype, device=x.device)
+    py, px = (Sh - nh) // 2, (Sw - nw) // 2
+    out = torch.full((b, 3, Sh, Sw), 114 / 255.0, dtype=dtype, device=x.device)
     out[:, :, py:py + nh, px:px + nw] = y
     return out, r, px, py
 
@@ -212,12 +230,13 @@ class Detektor:
 
     def __init__(self, backend, tryb, imgsz, partia, iou=0.3, max_det=10, zakladka=0.2, dtype=None):
         assert tryb in ("kafelki", "caly")
-        self.backend, self.tryb, self.S, self.partia = backend, tryb, int(imgsz), int(partia)
+        self.backend, self.tryb, self.partia = backend, tryb, int(partia)
+        self.S = int(imgsz) if tryb == "kafelki" else hw(imgsz)
         self.iou, self.max_det, self.zakladka = iou, max_det, zakladka
         self.dtype = dtype or (torch.float16 if torch.cuda.is_available() else torch.float32)
 
     def opis(self):
-        return dict(tryb=self.tryb, imgsz=self.S, partia=self.partia, iou=self.iou, max_det=self.max_det,
+        return dict(tryb=self.tryb, imgsz=list(hw(self.S)), partia=self.partia, iou=self.iou, max_det=self.max_det,
                     zakladka=self.zakladka, model=getattr(self.backend, "plik", type(self.backend).__name__),
                     conf=getattr(self.backend, "conf", None), klasy=getattr(self.backend, "klasy", None))
 
@@ -307,4 +326,4 @@ def porownaj(det_a, det_b, prog_iou=0.5):
                 odzysk=round(znal / wszystkie, 4) if wszystkie else float("nan"))
 
 
-__all__ = ["silnik", "BackendYolo", "Detektor", "info_pt", "wybierz_klase", "porownaj"]
+__all__ = ["silnik", "BackendYolo", "Detektor", "info_pt", "wybierz_klase", "porownaj", "rozmiar_prostokatny"]

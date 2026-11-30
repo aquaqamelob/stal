@@ -137,6 +137,22 @@ def test_pilka():
     assert np.array_equal(np.load(npz)["det"], pierwszy), "wznowienie zmienilo wynik"
     print("wznowienie detekcji: wynik identyczny")
 
+    # tryb "caly" z prostokatnym wejsciem (jak przy modelu uczonym na calych klatkach 1440): ramki wracaja
+    # do pikseli oryginalu
+    from stal.pilka.detekcja import Czytnik
+    from stal.pilka.silnik import rozmiar_prostokatny
+    S = rozmiar_prostokatny(1440, W, H)
+    dc = Detektor(Sztuczny(), "caly", S, 4, dtype=torch.float32)
+    x = Czytnik(tmp / "film.mp4", "cpu").klatki([20, 21, 22, 23])
+    bl = []
+    for i, dd in enumerate(dc(x)):
+        dd = dd.numpy()
+        t = 20 + i
+        j = np.argmin(np.hypot((dd[:, 0] + dd[:, 2]) / 2 - prawda[t][0], dd[:, 3] - prawda[t][1]))
+        bl.append(np.hypot((dd[j, 0] + dd[j, 2]) / 2 - prawda[t][0], dd[j, 3] - prawda[t][1]))
+    print(f"tryb caly {S}: blad ramki pilki max {max(bl):.1f} px")
+    assert S == (832, 1440) and max(bl) < 3
+
     d = np.load(npz)
     hom = Homografia.dla_filmu(tmp / "calib.npz", int(d["W"]), int(d["H"]))
     tor, info = sledz(d["det"], int(d["n_klatek"]), float(d["fps"]), hom, Param(), out)
