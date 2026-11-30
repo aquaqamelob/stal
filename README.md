@@ -1,7 +1,10 @@
 # stal — analiza meczu Stali Rzeszów
 
-Jeden pakiet `stal`, moduły jako podpakiety: na razie **`stal.pilka`** (+ `notebooks/pilka.ipynb`).
-Docelowo obok: `stal.homografia`, `stal.mot` (z `stal-tracking`), `stal.interpretacja`.
+Jeden pakiet `stal`, moduły jako podpakiety:
+- **`stal.pilka`** + `notebooks/pilka.ipynb`: piłka (YOLO `.engine`) z homografią,
+- **`stal.mot`** + `mot37/` + `notebooks/mot.ipynb`: zawodnicy, Deep-EIoU (Python 3.7) z pomocą homografii.
+
+Docelowo obok: `stal.homografia` (kalibracja), `stal.interpretacja`.
 Kod żyje w pakiecie, notebooki tylko go instalują (pip z gita) i wywołują.
 
 ## Uruchomienie (Colab)
@@ -70,3 +73,38 @@ src/stal/pilka/
 notebooks/pilka.ipynb
 tests/test_pilka.py
 ```
+
+## MOT zawodników — Deep-EIoU + homografia (`notebooks/mot.ipynb`)
+
+Ten sam zestaw co `stal-final.ipynb`: Python 3.7, torch 1.13 cu116, YOLOX-X (SportsMOT), OSNet ReID,
+poprawka pustych wycinków. Link: https://colab.research.google.com/github/aquaqamelob/stal/blob/main/notebooks/mot.ipynb
+
+**Cache na Dysku** (pierwsza sesja ~10–15 min i ~2.5 GB, kolejne ~2–3 min bez pobierania):
+
+| co | gdzie |
+|---|---|
+| paczki .deb python3.7, get-pip | `MyDrive/stal/cache/mot37/apt/`, `get-pip-3.7.py` |
+| koła pip (torch, zbudowane cython_bbox i torchreid) + dokładne wersje | `cache/mot37/wheels37/`, `freeze37.txt` |
+| Deep-EIoU (klon + commit) | `cache/mot37/deep-eiou.tgz`, `deep-eiou_commit.txt` |
+| wagi YOLOX / ReID, dodatkowy plik z gdown | `MyDrive/stal/weights/`, `cache/mot37/dodatkowy/` |
+
+**Co robi homografia** (`mot37/stal_boisko.py`, bez zmian w plikach Deep-EIoU):
+
+Deep-EIoU łączy tory po *ostatniej widzianej ramce* powiększonej o 70–80%. ReID wolno mu użyć tylko wtedy,
+gdy ramki się nakładają. Kompensacji ruchu kamery nie ma (`multi_gmc` istnieje, ale nie jest wołane).
+Zgubiony zawodnik zostaje więc w miejscu *obrazu*, gdzie zniknął, a kamera w tym czasie się przesuwa.
+
+| flaga | co robi | symulacja z prawdziwym kodem Deep-EIoU (8 scen po 60 s) |
+|---|---|---|
+| `--cmc` | ramki wszystkich torów co klatkę przez G = H_t · H_{t-1}⁻¹ (przyklejone do murawy) | przejęcia cudzego ID −35% średnio (nie w każdej scenie), nowe ID +9% |
+| `--poza_boiskiem` | detekcje ze stopami poza boiskiem + 3 m (ławka, trybuny) nie wchodzą do trackera | nie do oceny w symulacji |
+| `--bramka` | para tor-detekcja odrzucona, gdy na murawie dalej niż 1.5 m + 9 m/s·dt | bez wpływu |
+| sklejanie (`stal.mot.scalanie`) | po trackerze: koniec toru A + początek B blisko na murawie, podobny wygląd ReID, jednoznacznie | trafność sklejeń 93–100%, zawsze mniej zamian |
+
+**Diagnoza bez ręcznych etykiet** (`stal.mot.diagnoza`): `teleporty` (ID skacze >12 m/s po murawie, czyli
+przejęcie cudzego ID) i `id_wszystkich` (rozbite tory). W symulacji teleporty spadały razem z prawdziwymi
+przejęciami. Porównuj A i B na tym samym fragmencie.
+
+Testy: `DEEP_EIOU=/ścieżka/Deep-EIoU/Deep-EIoU python tests/test_mot.py` (symulacja) i `tests/test_runner.py`
+(cała pętla `stal_track.py` z podstawionym detektorem).
+
