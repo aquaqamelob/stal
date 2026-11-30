@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stal"
+version = "0.1.0"
+description = "Stal Rzeszów: analiza meczu — piłka (YOLO + homografia), docelowo MOT i interpretacja"
+requires-python = ">=3.10"
+# torch/torchvision/opencv sa w Colabie; TensorRT i Ultralytics instaluje stal.pilka.wersje.przypnij()
+# w wersjach przypietych na Dysku (zeby pliki .engine z Dysku pasowaly), dlatego nie ma ich tutaj.
+dependencies = ["numpy", "pandas", "scipy", "opencv-python", "tqdm", "torch", "torchvision"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ultralytics"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
