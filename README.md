@@ -79,9 +79,8 @@ tests/test_pilka.py
 Ten sam zestaw co `stal-final.ipynb`: Python 3.7, torch 1.13 cu116, YOLOX-X (SportsMOT), OSNet ReID,
 poprawka pustych wycinków. Link: https://colab.research.google.com/github/aquaqamelob/stal/blob/main/notebooks/mot.ipynb
 
-**Instalacja**: Twoje komendy z `stal-final.ipynb` 1:1 (`mot37/instaluj_py37.sh`). Pobrane paczki zostają na Dysku:
-`MyDrive/stal/cache/mot37/pip` i `apt` (torch, zbudowane cython_bbox/torchreid), `deep-eiou.tgz` (klon + commit),
-wagi w `MyDrive/stal/weights/`. Kolejne sesje nie ściągają ich od nowa.
+**Instalacja**: Twoje komendy z `stal-final.ipynb` (`mot37/instaluj_py37.sh`), bez cache: każda sesja od zera.
+Jedyny dodatek: numpy 1.21.6 dla Pythona 3.7 obok systemowego numpy Debiana (nowy Colab).
 
 **Co robi homografia** (`mot37/stal_boisko.py`, bez zmian w plikach Deep-EIoU):
 
