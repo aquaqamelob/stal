@@ -45,10 +45,10 @@ KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone sur
 MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test) | 'maski' | 'bez_masek' (10x szybszy)
 KAWALEK_MIN    = 2                  # McByte liczony i zapisywany co tyle minut filmu (wznawianie)
 MCBYTE_ROWNOLEGLE = 'auto'          # ile kawałków naraz (osobne procesy, TEN SAM wynik co po kolei); 'auto' = pamięć GPU / 5 GB,
-                                    # nie więcej niż rdzeni CPU i 8 (A100 40 GB: 8, L4: 4, T4: 2). Przy teście 1 min:
-                                    # KAWALEK_MIN = 0.25 -> 4 kawałki do równoległości
-MCBYTE_CUTIE   = {}                 # opcje wydajności Cutie, np. {'cutie_compile': True, 'cutie_channels_last': True}
-                                    # mogą minimalnie zmienić wynik -> sprawdź POROWNAJ_Z z przebiegiem bez nich
+                                    # nie więcej niż rdzeni CPU i 4 — na A100 4 procesy zajmują GPU w 93%, więcej nic nie daje.
+                                    # Przy teście 1 min: KAWALEK_MIN = 0.25 -> 4 kawałki do równoległości
+MCBYTE_CUTIE   = {'cutie_use_amp': True}   # Cutie w fp16: +35% na A100, IDF1 0.998 względem fp32 (stal10minut, 1 min)
+                                    # inne: 'cutie_compile', 'cutie_channels_last' — sprawdź POROWNAJ_Z przed włączeniem
 FILTR_DUCHOW   = True               # odrzuc ramki niemożliwe dla człowieka (z homografii) i spoza boiska, zanim trafią do McByte
 POROWNAJ_Z     = None               # np. FOL.mot / 'tory_maski_isolated_k120s.txt' — IDF1 nowego wyniku względem starego
 DET_PARTIA     = 4                  # ile klatek naraz w YOLOX (A100: 8-16)

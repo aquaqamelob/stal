@@ -387,9 +387,11 @@ def porownaj(A, B, min_iou=0.5):
 
 
 def auto_procesy(wariant):
-    """Ile kawalkow naraz na tej karcie: ~5 GB GPU na proces z maskami (1.5 GB bez), nie wiecej niz rdzeni CPU, maks. 8."""
+    """Ile kawalkow naraz na tej karcie: ~5 GB GPU na proces z maskami (1.5 GB bez), nie wiecej niz rdzeni CPU, maks. 4.
+    Pomiar A100 (maski): 1 proces 6.4 kl/s, 4 procesy razem 10.1 kl/s przy GPU zajetym w 93% — wiecej procesow
+    tylko sie przepycha o GPU. Limit pamieci zostaje dla mniejszych kart (L4: 4, T4: 2-3)."""
     from ..wspolne.gpu import ile_procesow
-    return ile_procesow(GB_NA_PROCES if WARIANTY[wariant].get("enable_mask_manager") else 1.5)
+    return ile_procesow(GB_NA_PROCES if WARIANTY[wariant].get("enable_mask_manager") else 1.5, maks=4)
 
 
 def metryki(W, fps, conf_hi=0.5):
