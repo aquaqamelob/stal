@@ -27,8 +27,24 @@ Wagi (cache na Dysku, za pierwszym razem pobierane same):
 `MyDrive/stal/weights/pnlcalib/SV_kp`, `SV_lines` (release PnLCalib v1.0.0) i
 `MyDrive/stal/weights/yolox_x_sportsmot_best_ckpt.pth.tar` (Deep-EIoU, gdown).
 
-Orientacyjnie na T4, 1 minuta filmu 1080p/30 fps: kalibracja ~8 min, detekcja ~5 min, McByte z maskami ~19 min
-(bez masek ~2 min), film ~1 min. Cały 10-minutowy film z maskami ~4 h na T4 — najpierw test na 1 minucie.
+Zmierzone na T4, 1 minuta filmu 1080p/30 fps: detekcja 4.5 min (6.6 kl/s), McByte z maskami ~14 min (2.2 kl/s).
+
+### Przyspieszenia bez zmiany wyniku
+- **Kawałki McByte równolegle** (`MCBYTE_ROWNOLEGLE`): każdy kawałek ma świeży tracker, więc kawałki są niezależne
+  i można je liczyć w osobnych procesach na jednym GPU — wynik bit w bit ten sam co po kolei (`test_v2`).
+  Ile procesów: ~5 GB GPU na proces (SAM + Cutie) i co najmniej 1 rdzeń CPU na proces; `'auto'` liczy to samo.
+- **Pilnowanie OOM**: McByte przy braku pamięci GPU po cichu przechodzi na samo IoU. Każde takie zdarzenie
+  jest liczone (`klatek_bez_masek_oom` w `tory_info.json`) i zgłaszane — wtedy mniej procesów.
+- **Pomiar**: każdy kawałek wypisuje podział czasu (odczyt filmu / maski SAM+Cutie / reszta McByte) i szczyt
+  pamięci GPU. Najpierw patrz tu, potem przyspieszaj.
+- **Detekcja**: dekodowanie i resize w wątku w tle (CPU liczy partię N+1, gdy GPU liczy N), normalizacja na GPU
+  — wejście sieci bit w bit to samo (`test_detektor_preproc`). Log mówi, ile % czasu GPU czekało na klatki.
+- **Kontrola**: `stal.mot.mcbyte.porownaj(A, B)` = IDF1 torów B względem A. Każde ustawienie zapisuje
+  `tory_<wariant>_k<kawałek>s.txt`, więc można porównać np. kawałki 30 s z 2 min (`POROWNAJ_Z` w notebooku).
+
+Granica kawałka to jedyne miejsce, gdzie dzielenie może coś zmienić: zawodnik zgubiony tuż przed granicą
+i odzyskany po niej dostaje nowe ID (pojedynczy tracker by go odzyskał). Im krótsze kawałki, tym więcej granic —
+sprawdź `porownaj` przed zmianą `KAWALEK_MIN`.
 
 ## Numer klatki — jedna konwencja wszędzie
 

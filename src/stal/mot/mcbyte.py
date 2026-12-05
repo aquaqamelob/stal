@@ -11,6 +11,15 @@ liczenia). Kazdy kawalek startuje `zakladka_s` wczesniej (swiezy tracker sie "ro
 ID nowego kawalka sa dopasowane do ID poprzedniego po IoU ramek (algorytm wegierski). Gotowy kawalek
 od razu lezy na Dysku: rozlaczylo -> uruchom jeszcze raz, policzy tylko brakujace.
 
+Przyspieszenia bez zmiany wyniku:
+  - kawalki sa od siebie niezalezne (kazdy ma swiezy tracker), wiec mozna liczyc je ROWNOLEGLE w osobnych
+    procesach na jednym GPU (`rownolegle=N`) — wynik bit w bit taki sam jak po kolei,
+  - pomiar czasu w kazdym kawalku: odczyt filmu / maski (SAM+Cutie) / reszta McByte, zeby bylo wiadomo,
+    co jest waskim gardlem,
+  - pilnowanie OOM: McByte przy braku pamieci GPU PO CICHU przechodzi na samo IoU (gorszy wynik bez bledu).
+    Tu kazde takie zdarzenie jest liczone i zglaszane — wtedy mniej procesow naraz.
+Kontrola jakosci: porownaj(A, B) = IDF1 torow B wzgledem A (np. kawalki 30 s vs 2 min, 1 proces vs 3).
+
 Wynik: tory.txt w formacie MOT: frame,id,x,y,w,h,score,-1,-1,-1
 UWAGA: frame = NUMER KLATKI FILMU od 0 (nie od 1 jak w MOTChallenge i nie od poczatku fragmentu) — ten sam
 numer co w calib.npz (start_frame) i w torze pilki. Szczegoly w tory_info.json.
@@ -43,23 +52,85 @@ def nowy_tracker(wariant, fps, device="cuda"):
     return McByteTracker(frame_rate=fps, **kw)
 
 
-def _sledz_kawalek(wid, det, a, b, wariant, device):
+class _LicznikOOM:
+    """McByte loguje OOM jako warning i dalej liczy bez masek. Liczymy te zdarzenia."""
+
+    def __init__(self):
+        import logging
+        self.n, self.log = 0, logging.getLogger("trackers.core.mcbyte.tracker")
+        self.h = logging.Handler()
+        self.h.emit = self._emit
+
+    def _emit(self, rec):
+        if "out-of-memory" in rec.getMessage():
+            self.n += 1
+
+    def __enter__(self):
+        self.log.addHandler(self.h)
+        return self
+
+    def __exit__(self, *_):
+        self.log.removeHandler(self.h)
+
+
+def _sledz_kawalek(wid, det, a, b, wariant, device, pasek=True):
+    """McByte na klatkach [a, b). Zwraca (wiersze, czasy)."""
     import supervision as sv
     tr = nowy_tracker(wariant, wid.fps, device)
+    czasy = dict(odczyt=0.0, maski=0.0, mcbyte=0.0)
+    mm = getattr(tr, "mask_manager", None)
+    if mm is not None:                                 # pomiar samego SAM + Cutie
+        oryg = mm.get_updated_masks
+
+        def mierz(*x, **k):
+            t = time.time()
+            try:
+                return oryg(*x, **k)
+            finally:
+                czasy["maski"] += time.time() - t
+        mm.get_updated_masks = mierz
     wiersze = []
-    for f, img in tqdm(wid.klatki(a, b), total=b - a, desc=f"McByte {a / wid.fps:.0f}-{b / wid.fps:.0f} s",
-                       mininterval=2):
-        xyxy, conf = det.dla(f)
-        d = sv.Detections(xyxy=np.asarray(xyxy, np.float32).reshape(-1, 4), confidence=np.asarray(conf, np.float32),
-                          class_id=np.zeros(len(conf), int))
-        t = tr.update(d, frame=cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-        if len(t) == 0:
-            continue
-        t = t[t.tracker_id >= 0]
-        c = t.confidence if t.confidence is not None else np.ones(len(t))
-        for (x1, y1, x2, y2), tid, s in zip(t.xyxy, t.tracker_id, c):
-            wiersze.append((f, int(tid), x1, y1, x2 - x1, y2 - y1, float(s)))
-    return np.array(wiersze, np.float64).reshape(-1, 7)
+    it = wid.klatki(a, b)
+    if pasek:
+        it = tqdm(it, total=b - a, desc=f"McByte {a / wid.fps:.0f}-{b / wid.fps:.0f} s", mininterval=2)
+    t_odczyt = time.time()
+    with _LicznikOOM() as oom:
+        for f, img in it:
+            xyxy, conf = det.dla(f)
+            d = sv.Detections(xyxy=np.asarray(xyxy, np.float32).reshape(-1, 4),
+                              confidence=np.asarray(conf, np.float32), class_id=np.zeros(len(conf), int))
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            t1 = time.time()
+            czasy["odczyt"] += t1 - t_odczyt
+            t = tr.update(d, frame=rgb)
+            t_odczyt = time.time()
+            czasy["mcbyte"] += t_odczyt - t1
+            if len(t) == 0:
+                continue
+            t = t[t.tracker_id >= 0]
+            c = t.confidence if t.confidence is not None else np.ones(len(t))
+            for (x1, y1, x2, y2), tid, sc in zip(t.xyxy, t.tracker_id, c):
+                wiersze.append((f, int(tid), x1, y1, x2 - x1, y2 - y1, float(sc)))
+    czasy["mcbyte"] -= czasy["maski"]                  # mcbyte = asocjacja + CMC + Kalman, bez masek
+    czasy.update(klatek=b - a, oom=oom.n)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            czasy["gpu_szczyt_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
+    except Exception:
+        pass
+    return np.array(wiersze, np.float64).reshape(-1, 7), czasy
+
+
+def opisz_czasy(c):
+    tot = c["odczyt"] + c["maski"] + c["mcbyte"]
+    s = (f"{c['klatek'] / max(tot, 1e-9):.2f} kl/s | odczyt filmu {100 * c['odczyt'] / tot:.0f}%, "
+         f"maski SAM+Cutie {100 * c['maski'] / tot:.0f}%, reszta McByte {100 * c['mcbyte'] / tot:.0f}%")
+    if "gpu_szczyt_gb" in c:
+        s += f" | GPU szczyt {c['gpu_szczyt_gb']} GB"
+    if c.get("oom"):
+        s += f" | !!! {c['oom']} klatek bez masek (brak pamieci GPU) — zmniejsz liczbe procesow"
+    return s
 
 
 def _iou(A, B):
@@ -146,42 +217,116 @@ def wczytaj_mot(sciezka):
     return np.loadtxt(sciezka, delimiter=",", ndmin=2)[:, :7]
 
 
-def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, zakladka_s=2.0, device="cuda"):
-    """McByte na klatkach [f0, f1) w kawalkach. Zwraca sciezke tory.txt."""
+def _plik_kawalka(kat, wariant, s, e):
+    return kat / f"k_{wariant}_{s:07d}_{e:07d}.txt"
+
+
+def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True):
+    """Jeden kawalek: McByte na [a, e) (a = s - zakladka), zapis wierszy + czasow (json obok)."""
+    wid = Wideo(film)
+    W, cz = _sledz_kawalek(wid, det, a, e, wariant, device, pasek)
+    p = _plik_kawalka(Path(kat), wariant, s, e)
+    zapisz_mot(p, W)
+    p.with_suffix(".json").write_text(json.dumps(cz))
+    return cz
+
+
+def _rownolegle(film, det, zadania, wariant, device, kat, n):
+    """Kawalki w n osobnych procesach (kazdy z wlasnym SAM/Cutie na tym samym GPU)."""
+    import subprocess
+    import sys
+    if not det.zrodla:
+        raise ValueError("rownolegle=N wymaga detekcji wczytanych z plikow (Detekcje.wczytaj / wykryj)")
+    kolejka, biegnace, t0 = list(zadania), [], time.time()
+    print(f"[McByte] {len(zadania)} kawalkow, {n} procesow naraz")
+    while kolejka or biegnace:
+        while kolejka and len(biegnace) < n:
+            a, s, e = kolejka.pop(0)
+            log = open(Path(kat) / f"log_{wariant}_{s:07d}.txt", "w")
+            cmd = [sys.executable, "-u", "-m", "stal.mot.mcbyte", "--film", str(film), "--a", str(a), "--s", str(s),
+                   "--e", str(e), "--wariant", wariant, "--device", device, "--kat", str(kat),
+                   "--det", *det.zrodla]
+            biegnace.append((subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), s, e, log, time.time()))
+        time.sleep(2)
+        for b in list(biegnace):
+            pr, s, e, log, ts = b
+            if pr.poll() is None:
+                continue
+            biegnace.remove(b)
+            log.close()
+            if pr.returncode:
+                ogon = Path(log.name).read_text()[-2000:]
+                raise RuntimeError(f"kawalek {s}-{e} zakonczyl sie bledem:\n{ogon}")
+            cz = json.loads(_plik_kawalka(Path(kat), wariant, s, e).with_suffix(".json").read_text())
+            print(f"[McByte] kawalek {s}-{e} gotowy po {(time.time() - ts) / 60:.1f} min: {opisz_czasy(cz)}")
+    print(f"[McByte] wszystkie kawalki: {(time.time() - t0) / 60:.1f} min")
+
+
+def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, zakladka_s=2.0, device="cuda",
+          rownolegle=1):
+    """McByte na klatkach [f0, f1) w kawalkach. rownolegle = ile kawalkow naraz (osobne procesy, ten sam wynik).
+    Zwraca sciezke tory.txt (kopia: tory_<wariant>_k<kawalek>s.txt, zeby porownac ustawienia)."""
     wid = Wideo(film)
     out_dir = Path(out_dir)
     kat = out_dir / "kawalki"
     kat.mkdir(parents=True, exist_ok=True)
     K, Z = max(1, int(round(kawalek_s * wid.fps))), int(round(zakladka_s * wid.fps))
     granice = [(s, min(f1, s + K)) for s in range(f0, f1, K)]
-    kawalki, t_all, n_all = [], 0.0, 0
-    for s, e in granice:
-        a = max(f0, s - Z)
-        p = kat / f"k_{wariant}_{s:07d}_{e:07d}.txt"
-        if not p.exists():
-            t0 = time.time()
-            W = _sledz_kawalek(wid, det, a, e, wariant, device)
-            t_all += time.time() - t0
-            n_all += e - a
-            zapisz_mot(p, W)
+    zadania = [(max(f0, s - Z), s, e) for s, e in granice if not _plik_kawalka(kat, wariant, s, e).exists()]
+    if zadania and rownolegle > 1 and len(zadania) > 1:
+        _rownolegle(film, det, zadania, wariant, device, kat, rownolegle)
+    else:
+        for a, s, e in zadania:
+            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat)
+            print(f"[McByte] kawalek {s}-{e}: {opisz_czasy(cz)}")
             try:
                 import torch
                 torch.cuda.empty_cache()
             except Exception:
                 pass
-        kawalki.append((s, e, wczytaj_mot(p)))
-    if n_all:
-        print(f"[McByte {wariant}] {n_all} klatek, {n_all / max(t_all, 1e-9):.2f} kl/s")
+    kawalki = [(s, e, wczytaj_mot(_plik_kawalka(kat, wariant, s, e))) for s, e in granice]
+    oom = sum(json.loads(_plik_kawalka(kat, wariant, s, e).with_suffix(".json").read_text()).get("oom", 0)
+              for s, e in granice if _plik_kawalka(kat, wariant, s, e).with_suffix(".json").exists())
     W, stat = sklej(kawalki)
     tory = out_dir / "tory.txt"
     zapisz_mot(tory, W)
+    kopia = out_dir / f"tory_{wariant}_k{kawalek_s:g}s.txt"
+    zapisz_mot(kopia, W)
     info = dict(format="frame,id,x,y,w,h,score,-1,-1,-1", klatki="numer klatki FILMU od 0", film=Path(film).name,
                 fps=wid.fps, od_klatki=int(f0), do_klatki=int(f1), wariant=wariant, kawalek_s=kawalek_s,
-                zakladka_s=zakladka_s, kawalki=stat,
+                zakladka_s=zakladka_s, kawalki=stat, klatek_bez_masek_oom=int(oom),
                 unikalne_id=int(len(np.unique(W[:, 1]))) if len(W) else 0, wierszy=int(len(W)))
     (out_dir / "tory_info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
-    print(f"[McByte] tory: {info['unikalne_id']} ID, {len(W)} wierszy -> {tory}")
+    print(f"[McByte] tory: {info['unikalne_id']} ID, {len(W)} wierszy -> {tory} (kopia {kopia.name})")
+    if oom:
+        print(f"!!! {oom} klatek policzonych bez masek (brak pamieci GPU). Zmniejsz `rownolegle` i policz te kawalki "
+              f"jeszcze raz (usun ich pliki z {kat}).")
     return str(tory)
+
+
+def porownaj(A, B, min_iou=0.5):
+    """Zgodnosc torow B z torami A (A traktowane jak prawda): IDF1, ile ramek wspolnych, ile ID.
+    1.0 = identyczne. Do sprawdzenia, czy przyspieszenie nie zmienilo wyniku."""
+    A, B = np.asarray(A)[:, :7], np.asarray(B)[:, :7]
+    ia, ib = {v: i for i, v in enumerate(np.unique(A[:, 1]))}, {v: i for i, v in enumerate(np.unique(B[:, 1]))}
+    para = np.zeros((len(ia), len(ib)))
+    trafione = 0
+    fa = {f: A[A[:, 0] == f] for f in np.unique(A[:, 0])}
+    for f in np.unique(B[:, 0]):
+        if f not in fa:
+            continue
+        a, b = fa[f], B[B[:, 0] == f]
+        M = _iou(a[:, 2:6], b[:, 2:6])
+        r, c = linear_sum_assignment(-M)
+        ok = M[r, c] >= min_iou
+        trafione += int(ok.sum())
+        for i, j in zip(r[ok], c[ok]):
+            para[ia[a[i, 1]], ib[b[j, 1]]] += 1
+    r, c = linear_sum_assignment(-para)
+    idtp = para[r, c].sum()
+    return dict(IDF1=round(2 * idtp / max(len(A) + len(B), 1), 4),
+                ramki_wspolne_proc=round(100 * 2 * trafione / max(len(A) + len(B), 1), 2),
+                id_A=len(ia), id_B=len(ib), wierszy_A=len(A), wierszy_B=len(B))
 
 
 def metryki(W, fps, conf_hi=0.5):
@@ -201,3 +346,24 @@ def metryki(W, fps, conf_hi=0.5):
     return dict(unikalne_ID=int(len(life)), ID_na_min=round(len(life) / max(n_min, 1e-9), 1),
                 ID_krotsze_niz_1s=int((dur < 1).sum()), mediana_toru_s=round(float(dur.median()), 1),
                 teleporty=tele)
+
+
+def _main(argv=None):
+    """Proces jednego kawalka (wolany przez _rownolegle)."""
+    import argparse
+    from .detektor import Detekcje
+    p = argparse.ArgumentParser()
+    p.add_argument("--film", required=True)
+    p.add_argument("--det", nargs="+", required=True)
+    for k in ("a", "s", "e"):
+        p.add_argument(f"--{k}", type=int, required=True)
+    p.add_argument("--wariant", default="maski_isolated")
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--kat", required=True)
+    x = p.parse_args(argv)
+    cz = policz_kawalek(x.film, Detekcje.wczytaj(x.det), x.a, x.s, x.e, x.wariant, x.device, x.kat, pasek=False)
+    print(opisz_czasy(cz))
+
+
+if __name__ == "__main__":
+    _main()

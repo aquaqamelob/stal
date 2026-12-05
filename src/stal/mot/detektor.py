@@ -76,25 +76,37 @@ class SportsYOLOX:
         return dict(model="YOLOX-X SportsMOT", conf=self.conf, nms=self.nms, test_size=list(self.test_size))
 
     def _preproc(self, bgr):
+        """CPU: tylko resize + ramka 114 (uint8). Normalizacja idzie na GPU w __call__ — te same operacje
+        float32 w tej samej kolejnosci co w YOLOX preproc(), wynik bit w bit ten sam (test_detektor_preproc)."""
         th, tw = self.test_size
         h, w = bgr.shape[:2]
         r = min(th / h, tw / w)
         resized = cv2.resize(bgr, (int(w * r), int(h * r)), interpolation=cv2.INTER_LINEAR)
         padded = np.full((th, tw, 3), 114, np.uint8)
         padded[: resized.shape[0], : resized.shape[1]] = resized
-        img = padded[:, :, ::-1].astype(np.float32) / 255.0      # BGR->RGB jak preproc() w YOLOX
-        img = (img - self.mean) / self.std
-        return np.ascontiguousarray(img.transpose(2, 0, 1)), r
+        return padded, r
 
-    def __call__(self, klatki_bgr):
+    def _normalizuj(self, x):
+        """[B,H,W,3] uint8 BGR (tensor) -> [B,3,H,W] float32 RGB znormalizowany, jak preproc() w YOLOX."""
         torch = self.torch
-        pre = [self._preproc(k) for k in klatki_bgr]
-        x = torch.from_numpy(np.stack([p[0] for p in pre])).to(self.device)
+        mean = torch.as_tensor(self.mean, device=x.device)
+        std = torch.as_tensor(self.std, device=x.device)
+        x = x.flip(-1).float() / 255.0
+        x = (x - mean) / std
+        return x.permute(0, 3, 1, 2).contiguous()
+
+    def __call__(self, klatki_bgr, pre=None):
+        """pre: gotowe (padded, r) z _preproc (np. policzone w watku czytajacym)."""
+        torch = self.torch
+        pre = pre or [self._preproc(k) for k in klatki_bgr]
+        x = torch.from_numpy(np.stack([p[0] for p in pre])).to(self.device, non_blocking=True)
+        x = self._normalizuj(x)
         x = x.half() if self.fp16 else x
         with torch.no_grad():
             outs = self.model(x).float()                         # [B, N, 6]: cx, cy, w, h, obj, cls
         wyn = []
-        for out, (_, r), k in zip(outs, pre, klatki_bgr):
+        hw = [k.shape[:2] if k is not None else None for k in klatki_bgr]
+        for out, (_, r), (h, w) in zip(outs, pre, hw):
             scores = out[:, 4] * out[:, 5]
             keep = scores >= self.conf
             out, scores = out[keep], scores[keep]
@@ -107,7 +119,6 @@ class SportsYOLOX:
             idx = torchvision.ops.nms(boxes, scores, self.nms)
             boxes = (boxes[idx] / r).cpu().numpy()
             scores = scores[idx].cpu().numpy()
-            h, w = k.shape[:2]
             boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, w - 1)
             boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, h - 1)
             ok = (boxes[:, 2] - boxes[:, 0] > 1) & (boxes[:, 3] - boxes[:, 1] > 1)
@@ -122,15 +133,18 @@ class Detekcje:
         o = np.argsort(frame, kind="stable")
         self.frame, self.xyxy, self.conf = frame[o], xyxy[o], conf[o]
         u, s = np.unique(self.frame, return_index=True)
+        self.zrodla = None
         self._zakres = dict(zip(u.tolist(), zip(s.tolist(), np.r_[s[1:], len(self.frame)].tolist())))
 
     @classmethod
     def wczytaj(cls, sciezki):
         sciezki = [sciezki] if isinstance(sciezki, (str, Path)) else list(sciezki)
         cz = [np.load(p) for p in sciezki]
-        return cls(np.concatenate([c["frame"] for c in cz]).astype(np.int64),
-                   np.concatenate([c["xyxy"] for c in cz]).reshape(-1, 4),
-                   np.concatenate([c["conf"] for c in cz]))
+        d = cls(np.concatenate([c["frame"] for c in cz]).astype(np.int64),
+                np.concatenate([c["xyxy"] for c in cz]).reshape(-1, 4),
+                np.concatenate([c["conf"] for c in cz]))
+        d.zrodla = [str(p) for p in sciezki]          # rownolegle kawalki McByte czytaja detekcje z tych plikow
+        return d
 
     def dla(self, f):
         if f not in self._zakres:
@@ -140,6 +154,52 @@ class Detekcje:
 
     def __len__(self):
         return len(self.frame)
+
+
+class _Ksztalt:
+    """Zamiast pelnej klatki do __call__ idzie tylko jej rozmiar (klatka zostaje w watku czytajacym)."""
+    def __init__(self, h, w):
+        self.shape = (h, w, 3)
+
+
+def _partie_w_tle(wid, s, e, partia, detektor, opis, glebokosc=3):
+    """Watek: dekodowanie + resize + ramka (CPU) dla partii N+1, gdy GPU liczy partie N.
+    Zwraca (numery klatek, rozmiary, gotowe wejscia). _partie_w_tle.czekanie = sekundy czekania GPU na CPU."""
+    import queue
+    import threading
+    q = queue.Queue(maxsize=glebokosc)
+    KONIEC = object()
+
+    def praca():
+        try:
+            idx, hw, pre = [], [], []
+            for f, img in wid.klatki(s, e):
+                idx.append(f)
+                hw.append(_Ksztalt(*img.shape[:2]))
+                pre.append(detektor._preproc(img))
+                if len(idx) == partia:
+                    q.put((idx, hw, pre))
+                    idx, hw, pre = [], [], []
+            if idx:
+                q.put((idx, hw, pre))
+        except BaseException as ex:          # blad w watku -> do glownego
+            q.put(ex)
+        q.put(KONIEC)
+
+    threading.Thread(target=praca, daemon=True).start()
+    _partie_w_tle.czekanie = 0.0
+    pasek = tqdm(total=e - s, desc=opis, mininterval=2)
+    while True:
+        t = time.time()
+        x = q.get()
+        _partie_w_tle.czekanie += time.time() - t
+        if x is KONIEC:
+            break
+        if isinstance(x, BaseException):
+            raise x
+        yield x
+        pasek.update(len(x[0]))
+    pasek.close()
 
 
 def wykryj(film, out_dir, detektor, f0, f1, kawalek_s=60, partia=4):
@@ -163,27 +223,20 @@ def wykryj(film, out_dir, detektor, f0, f1, kawalek_s=60, partia=4):
         pliki.append(p)
         if p.exists():
             continue
-        F, B, C, bufor, idx = [], [], [], [], []
+        F, B, C = [], [], []
         t0 = time.time()
-
-        def licz():
-            for f, (b, c) in zip(idx, detektor(bufor)):
+        czekanie = 0.0
+        for idx, hw, pre in _partie_w_tle(wid, s, e, partia, detektor, f"detekcja {s / wid.fps:.0f}-{e / wid.fps:.0f} s"):
+            for f, (b, c) in zip(idx, detektor(hw, pre)):
                 F.append(np.full(len(b), f, np.int32))
                 B.append(b)
                 C.append(c)
-            bufor.clear()
-            idx.clear()
-
-        for f, img in tqdm(wid.klatki(s, e), total=e - s, desc=f"detekcja {s / wid.fps:.0f}-{e / wid.fps:.0f} s",
-                           mininterval=2):
-            bufor.append(img)
-            idx.append(f)
-            if len(bufor) == partia:
-                licz()
-        if bufor:
-            licz()
-        czas += time.time() - t0
+        czekanie = _partie_w_tle.czekanie
+        dt = time.time() - t0
+        czas += dt
         kl += e - s
+        print(f"[detekcja] {s}-{e}: {(e - s) / dt:.1f} kl/s, czekanie na klatki {100 * czekanie / dt:.0f}% czasu "
+              f"(duzo = waskie gardlo to dekodowanie CPU, nie GPU)")
         tmp = p.with_suffix(".tmp.npz")
         np.savez(tmp, frame=np.concatenate(F) if F else np.zeros(0, np.int32),
                  xyxy=np.concatenate(B) if B else np.zeros((0, 4), np.float32),

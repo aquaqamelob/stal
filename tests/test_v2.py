@@ -25,7 +25,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from stal.film.sklej import renderuj                                   # noqa: E402
 from stal.mot.detektor import Detekcje                                 # noqa: E402
-from stal.mot.mcbyte import dopasuj_zakladke, sledz, wczytaj_mot      # noqa: E402
+from stal.mot.mcbyte import dopasuj_zakladke, porownaj, sledz, wczytaj_mot  # noqa: E402
 from stal.wspolne.foldery import Foldery                               # noqa: E402
 from stal.wspolne.homografia import Homografia                         # noqa: E402
 from stal.wspolne.wideo import Wideo, Zapis                            # noqa: E402
@@ -136,6 +136,23 @@ def test_mcbyte_i_film(tmp, det, prawda):
     assert {p: p.stat().st_mtime for p in (fol.mot / "kawalki").glob("*.txt")} == m0
     assert np.array_equal(wczytaj_mot(tory2), T)
 
+    # rownolegle (osobne procesy, detekcje z plikow) = bit w bit to samo co po kolei
+    np.savez(tmp / "det.npz", frame=det.frame, xyxy=det.xyxy, conf=det.conf)
+    det_pl = Detekcje.wczytaj([tmp / "det.npz"])
+    fol_r = Foldery.dla(tmp / "wyniki_rown", "film.mp4", 0, 0)
+    tory_r = sledz(tmp / "film.mp4", det_pl, 0, N, fol_r.mot, wariant="bez_masek", kawalek_s=2.0, zakladka_s=1.0,
+                   device="cpu", rownolegle=2)
+    assert np.array_equal(wczytaj_mot(tory_r), T), "rownolegle dalo inny wynik niz po kolei"
+    p = porownaj(T, wczytaj_mot(tory_r))
+    assert p["IDF1"] == 1.0, p
+    # porownaj wykrywa roznice: zamiana ID dwoch zawodnikow w polowie filmu
+    T2 = T.copy()
+    zam = (T2[:, 0] >= N // 2) & np.isin(T2[:, 1], [1, 2])
+    T2[zam, 1] = 3 - T2[zam, 1]
+    p2 = porownaj(T, T2)
+    assert 0.8 < p2["IDF1"] < 0.95 and p2["ramki_wspolne_proc"] == 100.0, p2
+    print("rownolegle = po kolei, porownaj:", p, "| z zamiana ID:", p2)
+
     out = renderuj(tmp / "film.mp4", tmp / "calib.npz", tory, fol.film / "film.mp4")
     wid = Wideo(out)
     assert (wid.W, wid.H) == (W, H) and wid.n == N, wid
@@ -165,11 +182,33 @@ def test_mcbyte_i_film(tmp, det, prawda):
     return out
 
 
+def test_detektor_preproc():
+    """Normalizacja na GPU (tu: torch CPU) = bit w bit stary preproc YOLOX na CPU."""
+    try:
+        import torch
+    except ImportError:
+        print("pomijam test preproc: brak torch")
+        return
+    from stal.mot.detektor import SportsYOLOX
+    d = object.__new__(SportsYOLOX)
+    d.torch, d.test_size = torch, (800, 1440)
+    d.mean = np.array([0.485, 0.456, 0.406], np.float32)
+    d.std = np.array([0.229, 0.224, 0.225], np.float32)
+    img = np.random.default_rng(1).integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
+    padded, r = d._preproc(img)
+    stary = padded[:, :, ::-1].astype(np.float32) / 255.0          # dokladnie jak w stal_mcbyte_test
+    stary = np.ascontiguousarray(((stary - d.mean) / d.std).transpose(2, 0, 1))
+    nowy = d._normalizuj(torch.from_numpy(padded[None]))[0].numpy()
+    assert stary.dtype == nowy.dtype and np.array_equal(stary, nowy), np.abs(stary - nowy).max()
+    print("preproc detektora: identyczny")
+
+
 if __name__ == "__main__":
     tmp = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp())
     tmp.mkdir(parents=True, exist_ok=True)
     det, prawda = scena(tmp)
     test_homografia_start_frame(tmp)
     test_dopasuj_zakladke()
+    test_detektor_preproc()
     test_mcbyte_i_film(tmp, det, prawda)
     print("OK", tmp)

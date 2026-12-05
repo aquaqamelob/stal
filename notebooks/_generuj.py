@@ -22,8 +22,8 @@ KOMORKI = [
 Każdy dział zapisuje do swojego folderu i **pomija to, co już policzone** — po rozłączeniu Colaba uruchom wszystko jeszcze raz,
 policzy tylko brakujące kawałki (detekcja co 60 s, McByte co `KAWALEK_MIN` min).
 
-Orientacyjnie na **T4, 1 minuta filmu (30 fps)**: kalibracja ~8 min, detekcja ~5 min, McByte z maskami ~19 min, film ~1 min.
-Cały 10-minutowy film z maskami to ~4 h na T4 — najpierw test na 1 minucie (`DL_S = 60`)."""),
+Orientacyjnie na **T4, 1 minuta filmu (30 fps)**: kalibracja ~8 min, detekcja ~4.5 min, McByte z maskami ~14 min, film ~1 min.\nMcByte wypisuje, gdzie idzie czas (odczyt filmu / maski SAM+Cutie / reszta) — to mówi, co przyspieszać.
+Cały 10-minutowy film z maskami to ~2.5 h na T4 w jednym procesie — `MCBYTE_ROWNOLEGLE` liczy kawałki naraz."""),
 
     (KOD, """#@title 1. Ustawienia
 FILM    = '/content/drive/MyDrive/stal/0/stal10minut.mp4'
@@ -42,6 +42,9 @@ KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone sur
 # MOT
 MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test) | 'maski' | 'bez_masek' (10x szybszy)
 KAWALEK_MIN    = 2                  # McByte liczony i zapisywany co tyle minut filmu (wznawianie)
+MCBYTE_ROWNOLEGLE = 'auto'          # ile kawałków naraz (osobne procesy, TEN SAM wynik co po kolei); 'auto' z GPU i CPU
+                                    # przy teście 1 min ustaw KAWALEK_MIN = 0.5, żeby były 2 kawałki do równoległości
+POROWNAJ_Z     = None               # np. FOL.mot / 'tory_maski_isolated_k120s.txt' — IDF1 nowego wyniku względem starego
 DET_PARTIA     = 4                  # ile klatek naraz w YOLOX (A100: 8-16)
 
 # film
@@ -109,7 +112,12 @@ if (FOL.kalibracja / 'parametry.png').exists():
 
     (KOD, """#@title 4. Detekcja (raz, cache co 60 s) + McByte w kawałkach → tory.txt
 import gc, json, torch
-if ROBIC['mot'] and (NADPISZ or not TORY.exists()):
+from stal.mot.mcbyte import wczytaj_mot, metryki, porownaj
+TORY_W = FOL.mot / f'tory_{MCBYTE_WARIANT}_k{60 * KAWALEK_MIN:g}s.txt'     # wynik tych ustawień
+if MCBYTE_ROWNOLEGLE == 'auto':
+    gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0
+    MCBYTE_ROWNOLEGLE = max(1, min(int(gb // 5), os.cpu_count() or 1, 4))   # ~5 GB GPU na proces SAM+Cutie
+if ROBIC['mot'] and (NADPISZ or not TORY_W.exists()):
     from stal.mot.detektor import przygotuj as przygotuj_det, SportsYOLOX, wykryj
     from stal.mot.mcbyte import sledz
     deep, ckpt = przygotuj_det('/content/Deep-EIoU', f'{WAGI}/yolox_x_sportsmot_best_ckpt.pth.tar')
@@ -117,18 +125,23 @@ if ROBIC['mot'] and (NADPISZ or not TORY.exists()):
     det = wykryj(SRC, FOL.mot, detektor, F0, F1, kawalek_s=60, partia=DET_PARTIA)
     del detektor; gc.collect(); torch.cuda.empty_cache()           # GPU dla SAM/Cutie
     if NADPISZ:
-        for p in (FOL.mot / 'kawalki').glob(f'k_{MCBYTE_WARIANT}_*.txt'):
+        for p in (FOL.mot / 'kawalki').glob(f'k_{MCBYTE_WARIANT}_*'):
             p.unlink()
+    print('McByte: procesów naraz', MCBYTE_ROWNOLEGLE)
     sledz(SRC, det, F0, F1, FOL.mot, wariant=MCBYTE_WARIANT, kawalek_s=60 * KAWALEK_MIN, zakladka_s=2.0,
-          device='cuda')
+          device='cuda', rownolegle=MCBYTE_ROWNOLEGLE)
+elif TORY_W.exists():
+    import shutil; shutil.copy(TORY_W, TORY)                       # tory.txt = wynik bieżących ustawień
+    print('MOT: biorę gotowe tory', TORY_W.name)
 else:
-    print('MOT: biorę gotowe tory' if TORY.exists() else 'MOT: wyłączony i brak tory.txt (film bez ramek)')
+    print('MOT: wyłączony i brak', TORY_W.name)
 
 if TORY.exists():
-    from stal.mot.mcbyte import wczytaj_mot, metryki
     info = json.loads((FOL.mot / 'tory_info.json').read_text())
     print('wariant:', info['wariant'], '| kawałki:', [(k['od'], k['do'], k['przejete_z_poprzedniego']) for k in info['kawalki']])
     print('metryki zastępcze:', metryki(wczytaj_mot(TORY), wid.fps))
+    if POROWNAJ_Z:
+        print('zgodność z', os.path.basename(str(POROWNAJ_Z)), porownaj(wczytaj_mot(POROWNAJ_Z), wczytaj_mot(TORY)))
     if CALIB.exists():
         from stal.mot.diagnoza import diagnoza
         from stal.wspolne.homografia import Homografia
