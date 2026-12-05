@@ -40,6 +40,7 @@ KAL_VOTE_EVERY = 5      # wolna kalibracja CPU co 5. klatkę, reszta z modelu PT
 KAL_STRIDE     = 1      # 2 = sieć na co 2. klatce (2x szybciej, interpolacja PTZ pomiędzy — to już zmienia wynik)
 KAL_PARTIA     = 8      # ile klatek naraz przez sieć (1 = jak w starym notatniku; A100/L4: 8-16, T4: 4-8)
 KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone surowe / cyjan stabilizowane)
+KAL_RAZEM_Z_DETEKCJA = 'auto'   # kalibracja w tle, gdy liczy się detekcja (niezależne działy); 'auto' = gdy GPU >= 30 GB
 
 # MOT
 MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test) | 'maski' | 'bez_masek' (10x szybszy)
@@ -101,24 +102,31 @@ print('wyniki:', FOL.korzen)"""),
 
     (KOD, """#@title 3. Kalibracja → calib.npz
 from IPython.display import Image, display
+KAL_W_TLE = None
 if ROBIC['kalibracja'] and (NADPISZ or not CALIB.exists()):
-    import shutil
+    import shutil, torch
     from stal.kalibracja.pnlcalib import przygotuj
     from stal.kalibracja.kalibruj import uruchom
     from stal.kalibracja.potok import porownaj_kalibracje
     POPRZ = FOL.kalibracja / 'calib_poprzednia.npz'
     if CALIB.exists():
         shutil.copy(CALIB, POPRZ)                       # NADPISZ: stary wynik zostaje do porównania
+    else:
+        POPRZ.unlink(missing_ok=True)
+    gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0
+    razem = ROBIC['mot'] and (KAL_RAZEM_Z_DETEKCJA is True or (KAL_RAZEM_Z_DETEKCJA == 'auto' and gb >= 30))
     repo, w_kp, w_l = przygotuj('/content/PnLCalib', f'{WAGI}/pnlcalib')
-    uruchom(SRC, FOL.kalibracja, repo, w_kp, w_l, start_s=START_S, dl_s=DL_S, fp16=True, pnl_refine=True,
-            vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO, partia=KAL_PARTIA)
-    if POPRZ.exists():
+    KAL_W_TLE = uruchom(SRC, FOL.kalibracja, repo, w_kp, w_l, start_s=START_S, dl_s=DL_S, fp16=True, pnl_refine=True,
+                        vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO, partia=KAL_PARTIA, w_tle=razem)
+    if razem:
+        print('kalibracja liczy się w tle — wynik po detekcji (komórka 4)')
+    elif POPRZ.exists():
         print('różnica względem poprzedniej kalibracji [m na murawie]:', porownaj_kalibracje(POPRZ, CALIB))
 else:
     print('kalibracja: biorę gotową' if CALIB.exists() else 'kalibracja: wyłączona i brak calib.npz (film bez linii i minimapy)')
-if (FOL.kalibracja / 'summary.txt').exists():
+if KAL_W_TLE is None and (FOL.kalibracja / 'summary.txt').exists():
     print((FOL.kalibracja / 'summary.txt').read_text())
-if (FOL.kalibracja / 'parametry.png').exists():
+if KAL_W_TLE is None and (FOL.kalibracja / 'parametry.png').exists():
     display(Image(str(FOL.kalibracja / 'parametry.png'), width=900))"""),
 
     (MD, "## Dział 2: zawodnicy (YOLOX-X SportsMOT + McByte)"),
@@ -127,7 +135,7 @@ if (FOL.kalibracja / 'parametry.png').exists():
 import gc, json, torch
 from IPython.display import Image, display
 from stal.mot.mcbyte import wczytaj_mot, metryki, porownaj
-NAZWA = (MCBYTE_WARIANT + ('_filtr' if FILTR_DUCHOW and CALIB.exists() else '')
+NAZWA = (MCBYTE_WARIANT + ('_filtr' if FILTR_DUCHOW and (CALIB.exists() or KAL_W_TLE is not None) else '')
          + ''.join('_' + k.replace('cutie_', '') for k, v in sorted(MCBYTE_CUTIE.items()) if v))
 TORY_W = FOL.mot / f'tory_{NAZWA}_k{60 * KAWALEK_MIN:g}s.txt'     # wynik tych ustawień
 if MCBYTE_ROWNOLEGLE == 'auto':
@@ -140,6 +148,13 @@ if ROBIC['mot'] and (NADPISZ or not TORY_W.exists()):
     detektor = SportsYOLOX(deep, ckpt, device='cuda', fp16=True)
     det = wykryj(SRC, FOL.mot, detektor, F0, F1, kawalek_s=60, partia=DET_PARTIA)
     del detektor; gc.collect(); torch.cuda.empty_cache()           # GPU dla SAM/Cutie
+    if KAL_W_TLE is not None:                                       # filtr duchów potrzebuje kalibracji
+        print('czekam na kalibrację w tle:')
+        KAL_W_TLE.czekaj(); KAL_W_TLE = None
+        from stal.kalibracja.potok import porownaj_kalibracje
+        if (FOL.kalibracja / 'calib_poprzednia.npz').exists():
+            print('różnica względem poprzedniej kalibracji [m na murawie]:',
+                  porownaj_kalibracje(FOL.kalibracja / 'calib_poprzednia.npz', CALIB))
     if FILTR_DUCHOW and CALIB.exists():
         from stal.mot.detektor import mozaika_odrzuconych
         from stal.wspolne.homografia import Homografia
@@ -162,6 +177,8 @@ elif TORY_W.exists():
 else:
     print('MOT: wyłączony i brak', TORY_W.name)
 
+if KAL_W_TLE is not None:                                           # MOT nie liczył się, a kalibracja w tle
+    KAL_W_TLE.czekaj(); KAL_W_TLE = None
 if TORY.exists():
     info = json.loads((FOL.mot / 'tory_info.json').read_text())
     print('wariant:', info['wariant'], '| kawałki:', [(k['od'], k['do'], k['przejete_z_poprzedniego']) for k in info['kawalki']])

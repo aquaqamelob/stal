@@ -43,6 +43,7 @@ def argumenty(argv=None):
     p.add_argument("--fp16", action="store_true")
     p.add_argument("--partia", type=int, default=8, help="ile klatek naraz przez siec (GPU); 1 = jak w notatniku")
     p.add_argument("--kawalek_s", type=float, default=60.0, help="etap 1 zapisywany co tyle sekund filmu (wznawianie)")
+    p.add_argument("--procesy_cpu", type=int, default=0, help="procesy kalibracji CPU (0 = rdzenie - 2, maks. 8)")
     p.add_argument("--mode", choices=["ptz", "smooth"], default="ptz")
     p.add_argument("--smooth_sigma", type=float, default=4.0, help="wygladzanie w klatkach (0 = brak)")
     p.add_argument("--outlier_deg", type=float, default=1.5)
@@ -329,14 +330,20 @@ def main(argv=None):
 
 
 def uruchom(film, out_dir, repo, wagi_kp, wagi_linie, start_s=0.0, dl_s=0.0, fp16=True, pnl_refine=True,
-            vote_every=5, stride=1, smooth_sigma=4.0, wideo=False, partia=8, dodatkowe=()):
-    """Odpala kalibracje w osobnym procesie i przepisuje jego wyjscie na zywo (pasek postepu w Colabie)."""
+            vote_every=5, stride=1, smooth_sigma=4.0, wideo=False, partia=8, procesy_cpu=0, w_tle=False, dodatkowe=()):
+    """Odpala kalibracje w osobnym procesie i przepisuje jego wyjscie na zywo (pasek postepu w Colabie).
+    w_tle=True: nie czeka — zwraca stal.wspolne.proces.WTle (log w <out_dir>/kalibracja.log), .czekaj() pozniej;
+    w tym czasie w notebooku moze liczyc sie detekcja (oba dzialy sa niezalezne)."""
     cmd = [sys.executable, "-u", "-m", "stal.kalibracja.kalibruj", "--repo", repo, "--weights_kp", wagi_kp,
            "--weights_line", wagi_linie, "--input", str(film), "--out_dir", str(out_dir),
            "--start_s", str(start_s), "--dl_s", str(dl_s), "--vote_every", str(vote_every),
            "--stride", str(stride), "--smooth_sigma", str(smooth_sigma), "--partia", str(partia)]
+    cmd += ["--procesy_cpu", str(procesy_cpu)]
     cmd += ["--fp16"] * fp16 + ["--pnl_refine"] * pnl_refine + ["--wideo"] * wideo + list(dodatkowe)
     print("$", " ".join(cmd))
+    if w_tle:
+        from ..wspolne.proces import WTle
+        return WTle(cmd, os.path.join(str(out_dir), "kalibracja.log"))
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as pr:
         while True:
             b = pr.stdout.read(256)

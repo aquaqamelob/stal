@@ -71,8 +71,12 @@ sprawdź `porownaj` przed zmianą `KAWALEK_MIN`.
 (`--start_s`, `--dl_s`) i `start_frame` w `calib.npz`. Liczy się w osobnym procesie (kod PnLCalib importuje się po
 `chdir` jako `model`/`utils`), `uruchom()` przepisuje jego wyjście na żywo.
 
-Etap 1 (sieć + surowa kalibracja, ~99% czasu) to potok w 3 wątkach (`potok.py`): czytnik klatek, sieć w partiach
-po `KAL_PARTIA` klatek na GPU, kalibracja na CPU — GPU nie czeka na CPU i odwrotnie. Punkty z map ciepła idą na CPU
+Etap 1 (sieć + surowa kalibracja, ~99% czasu) to potok (`potok.py`): wątek czytnika klatek, sieć w partiach
+po `KAL_PARTIA` klatek na GPU, kalibracja w **puli procesów CPU** (rdzenie − 2, maks. 8). Procesy, nie wątek:
+wątek kalibracji trzymał GIL i sieć nie nadążała wysyłać pracy na GPU (A100: 23 kl/s przy GPU 62%). PnLCalib
+liczy każdą klatkę od zera, więc podział na procesy daje bit w bit ten sam wynik (sprawdzone: 3 klatki
+z odtworzoną kamerą, różna kolejność i procesy). Na karcie z ≥ 30 GB kalibracja idzie w tle razem z detekcją
+(`KAL_RAZEM_Z_DETEKCJA`), log w `kalibracja/kalibracja.log`. Punkty z map ciepła idą na CPU
 jednym transferem na partię (wcześniej setki `.item()` na klatkę). Zapis co 60 s filmu w `kalibracja/etap1/`
 — po rozłączeniu liczy tylko brakujące kawałki. Każdy kawałek wypisuje podział czasu i średnie użycie GPU.
 Te same operacje i progi co w notatniku; partia 1 vs 2 na CPU dała identyczne punkty. W fp16 na GPU partia może

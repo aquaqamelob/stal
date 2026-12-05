@@ -9,6 +9,7 @@ Jest: trzy watki w potoku
     czytnik (CPU)   dekodowanie + BGR->RGB, partie po --partia klatek
     siec (GPU)      partia naraz przez oba modele, punkty z map ciepla na GPU, jeden transfer na CPU na partie
     kalibracja (CPU) dla kazdej klatki: complete_keypoints, FramebyFrameCalib, heuristic_voting co --vote_every
+                    — w puli procesow (--procesy_cpu, domyslnie rdzenie - 2, maks. 8)
 Te same operacje i progi co w notatniku. Jedyna roznica numeryczna: siec w partii zamiast pojedynczo (cuDNN moze
 wybrac inny algorytm splotu w fp16) — porownaj z kalibracja liczona partia 1 przez porownaj_kalibracje().
 
@@ -18,6 +19,7 @@ Kazdy kawalek wypisuje podzial czasu i srednie uzycie GPU — wiadomo, co jest w
 """
 
 import json
+import os
 import pickle
 import queue
 import threading
@@ -29,6 +31,62 @@ import numpy as np
 from ..wspolne.gpu import MonitorGPU
 
 KONIEC = object()
+
+
+# ---------------- kalibracja CPU w osobnych procesach ----------------
+# PnLCalib liczy kazda klatke od zera (FramebyFrameCalib.update + heuristic_voting nie korzystaja z poprzedniej
+# klatki), wiec klatki mozna rozdzielic miedzy procesy — wynik ten sam. Procesy zamiast watku, bo watek kalibracji
+# trzymal GIL i watek sieci nie nadazal wysylac pracy na GPU (A100: GPU 62-64%, siec 100% czasu w watku).
+_P = {}
+
+
+def _init_proces(repo, W, H, a_dict):
+    import os
+    import sys
+    sys.path.insert(0, repo)
+    os.chdir(repo)
+    from utils.utils_calib import FramebyFrameCalib
+    from utils.utils_heatmap import complete_keypoints, coords_to_dict
+    _P.update(cam=FramebyFrameCalib(iwidth=W, iheight=H, denormalize=True), complete=complete_keypoints,
+              to_dict=coords_to_dict, a=a_dict)
+
+
+def _kalibruj_partie(fs, kp, kl, F0):
+    """W procesie roboczym: dla klatek fs (punkty kp/kl z sieci, numpy) -> (lista recs, czas)."""
+    import torch
+    t = time.time()
+    a, cam = _P["a"], _P["cam"]
+    kpd = _P["to_dict"](torch.from_numpy(kp), threshold=a["kp_threshold"])
+    lnd = _P["to_dict"](torch.from_numpy(kl), threshold=a["line_threshold"])
+    recs = []
+    for j, f in enumerate(fs):
+        k2, l2 = _P["complete"](kpd[j], lnd[j], w=960, h=540, normalize=True)
+        cam.update(k2, l2)
+        corr = np.array([[v["xi"], v["yi"], v["xw"], v["yw"], v["zw"]] for v in cam.subsets["full"].values()],
+                        dtype=float).reshape(-1, 5)
+        raw = None
+        if ((f - F0) // a["stride"]) % a["vote_every"] == 0:
+            try:
+                res = cam.heuristic_voting(refine_lines=a["pnl_refine"])
+            except Exception:
+                res = None
+            if res is not None and res.get("cam_params") is not None:
+                cp = res["cam_params"]
+                raw = dict(R=np.array(cp["rotation_matrix"], float), f=float(cp["x_focal_length"]),
+                           fy=float(cp["y_focal_length"]), pp=np.array(cp["principal_point"], float),
+                           C=np.array(cp["position_meters"], float), err=float(res["rep_err"]))
+        recs.append(dict(i=f - F0, corr=corr, raw=raw))
+    return recs, time.time() - t
+
+
+def pula_procesow(a, W, H, n):
+    """Pula n procesow CPU do kalibracji (spawn: bez dziedziczenia CUDA z procesu glownego)."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    ad = dict(kp_threshold=a.kp_threshold, line_threshold=a.line_threshold, stride=a.stride,
+              vote_every=a.vote_every, pnl_refine=bool(a.pnl_refine))
+    return ProcessPoolExecutor(n, mp_context=mp.get_context("spawn"), initializer=_init_proces,
+                               initargs=(os.path.abspath(a.repo), W, H, ad))
 
 
 def _watek(cel, *args):
@@ -45,13 +103,12 @@ def _watek(cel, *args):
     return t, bledy
 
 
-def _kawalek(a, wid, s, e, dev, model, model_l, resize, Calib, fn, F0, pasek):
+def _kawalek(a, wid, s, e, dev, model, model_l, resize, fn, F0, pasek, pula, n_proc):
     import cv2
     import torch
 
-    q_kl, q_pk = queue.Queue(maxsize=3), queue.Queue(maxsize=3)
+    q_kl = queue.Queue(maxsize=3)
     czas = dict(czytnik=0.0, gpu_czeka=0.0, siec=0.0, kalibracja=0.0)
-    recs = []
 
     def czytnik():
         fs, imgs = [], []
@@ -68,52 +125,30 @@ def _kawalek(a, wid, s, e, dev, model, model_l, resize, Calib, fn, F0, pasek):
             q_kl.put((fs, np.stack(imgs)))
         q_kl.put(KONIEC)
 
-    def kalibracja():
-        cam = Calib(iwidth=wid.W, iheight=wid.H, denormalize=True)
-        while True:
-            x = q_pk.get()
-            if x is KONIEC:
-                return
-            t = time.time()
-            fs, kp, kl = x
-            kpd = fn["to_dict"](kp, threshold=a.kp_threshold)
-            lnd = fn["to_dict"](kl, threshold=a.line_threshold)
-            for j, f in enumerate(fs):
-                k2, l2 = fn["complete"](kpd[j], lnd[j], w=960, h=540, normalize=True)
-                cam.update(k2, l2)
-                corr = np.array([[v["xi"], v["yi"], v["xw"], v["yw"], v["zw"]] for v in cam.subsets["full"].values()],
-                                dtype=float).reshape(-1, 5)
-                raw = None
-                if ((f - F0) // a.stride) % a.vote_every == 0:      # te same klatki co w notatniku
-                    try:
-                        res = cam.heuristic_voting(refine_lines=a.pnl_refine)
-                    except Exception:
-                        res = None
-                    if res is not None and res.get("cam_params") is not None:
-                        cp = res["cam_params"]
-                        raw = dict(R=np.array(cp["rotation_matrix"], float), f=float(cp["x_focal_length"]),
-                                   fy=float(cp["y_focal_length"]), pp=np.array(cp["principal_point"], float),
-                                   C=np.array(cp["position_meters"], float), err=float(res["rep_err"]))
-                recs.append(dict(i=f - F0, corr=corr, raw=raw))
-            czas["kalibracja"] += time.time() - t
+    recs, w_toku = [], []
+
+    def odbierz(do_ilu):
+        while len(w_toku) > do_ilu:
+            r, dt = w_toku.pop(0).result()
+            recs.extend(r)
+            czas["kalibracja"] += dt
             if pasek is not None:
-                pasek.update(len(fs))
+                pasek.update(len(r))
 
     tc, bc = _watek(czytnik)
-    tk, bk = _watek(kalibracja)
     auto = a.fp16 and dev.startswith("cuda")
     pin = dev.startswith("cuda")
     t0 = time.time()
     try:
         while True:
             t = time.time()
-            while True:                       # czekanie z kontrola bledow watkow
+            while True:
                 try:
                     x = q_kl.get(timeout=1.0)
                     break
                 except queue.Empty:
-                    if bc or bk:
-                        raise (bc or bk)[0]
+                    if bc:
+                        raise bc[0]
             czas["gpu_czeka"] += time.time() - t
             if x is KONIEC:
                 break
@@ -128,27 +163,23 @@ def _kawalek(a, wid, s, e, dev, model, model_l, resize, Calib, fn, F0, pasek):
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=auto):
                 hm = model(xt).float()
                 hml = model_l(xt).float()
-            kp = fn["get_kp"](hm[:, :-1, :, :]).cpu()
-            kl = fn["get_kp_l"](hml[:, :-1, :, :]).cpu()
+            kp = fn["get_kp"](hm[:, :-1, :, :]).cpu().numpy()
+            kl = fn["get_kp_l"](hml[:, :-1, :, :]).cpu().numpy()
             czas["siec"] += time.time() - t
-            while True:
-                try:
-                    q_pk.put((fs, kp, kl), timeout=1.0)
-                    break
-                except queue.Full:
-                    if bk:
-                        raise bk[0]
-        q_pk.put(KONIEC)
-        tk.join()
-        if bc or bk:
-            raise (bc or bk)[0]
+            w_toku.append(pula.submit(_kalibruj_partie, fs, kp, kl, F0))
+            odbierz(3 * n_proc)                  # najwyzej tyle partii czeka na CPU (pamiec)
+        odbierz(0)
+        if bc:
+            raise bc[0]
     finally:
         tc.join(timeout=0.1)
     czas["sciana"] = time.time() - t0
+    czas["procesy"] = n_proc
     return sorted(recs, key=lambda r: r["i"]), czas
 
 
 def etap1(a, wid, F0, F1, dev, zaladuj, resize, Calib, out, fn):
+    """Calib zostaje w sygnaturze dla zgodnosci; kalibracja idzie w procesach (pula_procesow)."""
     from tqdm import tqdm
     kat = Path(out) / "etap1"
     kat.mkdir(parents=True, exist_ok=True)
@@ -169,26 +200,32 @@ def etap1(a, wid, F0, F1, dev, zaladuj, resize, Calib, out, fn):
         print(f"[etap 1] wczytuje {len(gotowe)}/{len(granice)} gotowych kawalkow")
     do_liczenia = sum(len(range(s, e, a.stride)) for s, e in granice if (s, e) not in gotowe)
     pasek = tqdm(total=do_liczenia, desc="1/3 detekcja+kalibracja", unit="kl", mininterval=2) if do_liczenia else None
-    recs = []
+    recs, pula = [], None
+    n_proc = a.procesy_cpu or max(1, min((os.cpu_count() or 2) - 2, 8))
     for s, e in granice:
         p = kat / f"e1_{s:07d}_{e:07d}.pkl"
         if (s, e) in gotowe:
             recs += pickle.loads(p.read_bytes())
             continue
         model, model_l = zaladuj()
+        if pula is None:
+            pula = pula_procesow(a, wid.W, wid.H, n_proc)
+            print(f"[etap 1] kalibracja CPU: {n_proc} procesow (rdzeni: {os.cpu_count()})")
         with MonitorGPU() as gpu:
-            r, cz = _kawalek(a, wid, s, e, dev, model, model_l, resize, Calib, fn, F0, pasek)
+            r, cz = _kawalek(a, wid, s, e, dev, model, model_l, resize, fn, F0, pasek, pula, n_proc)
         tmp = p.with_suffix(".tmp")
         tmp.write_bytes(pickle.dumps(r))
         tmp.replace(p)
         recs += r
         sc = cz["sciana"]
         msg = (f"[etap 1] {s / wid.fps:.0f}-{e / wid.fps:.0f} s: {len(r) / sc:.1f} kl/s | siec {100 * cz['siec'] / sc:.0f}% "
-               f"czasu, siec czeka na klatki {100 * cz['gpu_czeka'] / sc:.0f}%, kalibracja CPU zajeta "
-               f"{100 * cz['kalibracja'] / sc:.0f}% | {gpu.opis()}")
+               f"czasu, siec czeka na klatki {100 * cz['gpu_czeka'] / sc:.0f}%, procesy kalibracji zajete "
+               f"{100 * cz['kalibracja'] / (sc * cz['procesy']):.0f}% | {gpu.opis()}")
         (pasek.write if pasek is not None else print)(msg)
     if pasek is not None:
         pasek.close()
+    if pula is not None:
+        pula.shutdown()
     return sorted(recs, key=lambda r: r["i"])
 
 
