@@ -4,6 +4,7 @@ foldery.py — gdzie kazdy dzial zapisuje wyniki. Jeden film (i fragment) = jede
     <WYNIKI>/<film>[_od<start>s_<dl>s]/
         kalibracja/   calib.npz, calib.csv, summary.txt, parametry.png, [kontrola_kalibracji.mp4]
         mot/          detekcje/ (cache YOLOX co 60 s), kawalki/ (McByte co N min), tory.txt, tory_info.json
+        druzyny/      MOT_with_team.txt, teams_report.json, ocena/ (mozaiki), tozsamosci/ (MOT_with_gid.txt ...)
         pilka/        tor_pilki.csv ...
         film/         film.mp4, pozycje.csv
 
@@ -13,7 +14,7 @@ Fragment w nazwie, bo kalibracja z testu na 1. minucie nie moze sie pomylic z ka
 from dataclasses import dataclass
 from pathlib import Path
 
-DZIALY = ("kalibracja", "mot", "pilka", "film")
+DZIALY = ("kalibracja", "mot", "druzyny", "pilka", "film")
 
 
 def nazwa_fragmentu(film, start_s=0, dl_s=0):

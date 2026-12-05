@@ -17,7 +17,8 @@ KOMORKI = [
 |---|---|---|
 | `kalibracja/` | PnLCalib + stabilizacja PTZ (kamera stoi, obraca się i zoomuje) | `calib.npz` (homografia na klatkę), `summary.txt`, `parametry.png` |
 | `mot/` | YOLOX-X SportsMOT (detekcja raz, cache) + McByte z maskami SAM/Cutie + isolated | `tory.txt` (MOT, **klatka filmu od 0**), `tory_info.json` |
-| `film/` | linie boiska z homografii + ramki i ID z McByte + minimapa w prawym górnym rogu | `film.mp4`, `pozycje.csv` (zawodnicy na murawie w metrach) |
+| `druzyny/` | drużyny po kolorze (A / B / inny = sędziowie, liniowi, bramkarze) + tożsamości (sklejanie przerwanych torów) — kod kolegi | `MOT_with_team.txt`, `ocena/`, `tozsamosci/MOT_with_gid.txt` |
+| `film/` | linie boiska z homografii + ramki z McByte w kolorach drużyn + minimapa w prawym górnym rogu | `film.mp4`, `pozycje.csv` (zawodnicy na murawie w metrach) |
 
 Każdy dział zapisuje do swojego folderu i **pomija to, co już policzone** — po rozłączeniu Colaba uruchom wszystko jeszcze raz,
 policzy tylko brakujące kawałki (detekcja co 60 s, McByte co `KAWALEK_MIN` min).
@@ -32,7 +33,7 @@ DL_S    = 60       # ile sekund (0 = do końca filmu). Najpierw test na 1 minuci
 WYNIKI  = '/content/drive/MyDrive/stal/wyniki'      # tu powstanie <film>[_od..s_..s]/{kalibracja,mot,film}
 WAGI    = '/content/drive/MyDrive/stal/weights'     # cache wag: pnlcalib/SV_kp, SV_lines, yolox_x_sportsmot_best_ckpt.pth.tar
 
-ROBIC = dict(kalibracja=True, mot=True, film=True)   # wyłącz dział, który już masz / którego nie potrzebujesz
+ROBIC = dict(kalibracja=True, mot=True, druzyny=True, film=True)   # wyłącz dział, który już masz / którego nie potrzebujesz
 
 # kalibracja (ustawienia, które wygrały w kalibracja_pnlcalib_vs_nbjw)
 KAL_VOTE_EVERY = 5      # wolna kalibracja CPU co 5. klatkę, reszta z modelu PTZ
@@ -160,17 +161,35 @@ if TORY.exists():
         from stal.wspolne.homografia import Homografia
         print('z homografią:', diagnoza(str(TORY), wid.fps, Homografia.dla_filmu(CALIB, wid.W, wid.H)))"""),
 
-    (MD, "## Dział 3: film (homografia + McByte + minimapa)"),
+    (MD, "## Dział 3: drużyny (kolor) + tożsamości"),
 
-    (KOD, """#@title 5. Film: linie boiska + ramki z ID + minimapa w prawym górnym rogu
+    (KOD, """#@title 5. Drużyny (teams.py) + ocena (mozaiki) + tożsamości → druzyny/
+from stal.wspolne.proces import modul
+DR = FOL.druzyny
+if ROBIC['druzyny'] and TORY.exists() and (NADPISZ or not (DR / 'MOT_with_team.txt').exists()):
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'scikit-learn'], check=True)
+    modul('stal.druzyny.teams', '--video', SRC, '--mot', TORY, '--out', DR, '--start', START_S,
+          '--duration', DL_S, '--preview-seconds', -1)
+    modul('stal.druzyny.ocena', '--video', SRC, '--res', DR)
+    modul('stal.tozsamosci.tozsamosci', '--res', DR)
+else:
+    print('drużyny: biorę gotowe' if (DR / 'MOT_with_team.txt').exists() else 'drużyny: brak (wyłączone albo brak tory.txt)')
+for m in ('mozaika_A.png', 'mozaika_B.png', 'mozaika_inny.png'):     # w A i B ma być jeden kolor koszulki
+    if (DR / 'ocena' / m).exists():
+        print(m); display(Image(str(DR / 'ocena' / m), width=900))"""),
+
+    (MD, "## Dział 4: film (homografia + McByte + drużyny + minimapa)"),
+
+    (KOD, """#@title 6. Film: linie boiska + ramki w kolorach drużyn (numer = tożsamość) + minimapa w prawym górnym rogu
 from stal.film.sklej import renderuj
 OUT = FOL.film / 'film.mp4'
 if ROBIC['film'] and (NADPISZ or not OUT.exists()):
     renderuj(SRC, CALIB if CALIB.exists() else None, TORY if TORY.exists() else None, OUT,
-             start_s=START_S, dl_s=DL_S, pilka=PILKA_CSV)
+             start_s=START_S, dl_s=DL_S, pilka=PILKA_CSV,
+             druzyny=FOL.druzyny if (FOL.druzyny / 'MOT_with_team.txt').exists() else None)
 print('Film:', OUT)"""),
 
-    (KOD, """#@title 6. Podgląd: klatka ze środka filmu (pełny film pobierz z Dysku)
+    (KOD, """#@title 7. Podgląd: klatka ze środka filmu (pełny film pobierz z Dysku)
 import cv2
 from IPython.display import Image, display
 cap = cv2.VideoCapture(str(OUT)); n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))

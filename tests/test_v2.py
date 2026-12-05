@@ -224,6 +224,31 @@ def test_detektor_preproc():
     print("preproc detektora: identyczny")
 
 
+def test_druzyny_tozsamosci(tmp, tory):
+    """Kod kolegi (druzyny + tozsamosci) na torach McByte z v2: 3 czerwonych vs 3 niebieskich, kazdy ID
+    w jednej druzynie przez caly film; tozsamosci licza sie; film koloruje po druzynach."""
+    try:
+        import sklearn  # noqa: F401
+    except ImportError:
+        print("pomijam druzyny: brak scikit-learn")
+        return
+    from stal.wspolne.proces import modul
+    dr = tmp / "druzyny"
+    modul("stal.druzyny.teams", "--video", tmp / "film.mp4", "--mot", tory, "--out", dr, "--preview-seconds", -1)
+    modul("stal.druzyny.ocena", "--video", tmp / "film.mp4", "--res", dr)
+    modul("stal.tozsamosci.tozsamosci", "--res", dr)
+    m = pd.read_csv(dr / "MOT_with_team.txt", header=None)
+    druz = m.groupby(1)[10].agg(lambda s: set(s))
+    assert all(len(v) == 1 for v in druz), druz
+    assert {next(iter(druz[i])) for i in (1, 3, 5)} != {next(iter(druz[i])) for i in (2, 4, 6)}
+    g = pd.read_csv(dr / "tozsamosci" / "MOT_with_gid.txt", header=None)
+    assert len(g) == len(m) and g[11].nunique() == 6
+    out = renderuj(tmp / "film.mp4", tmp / "calib.npz", tory, tmp / "film_druzyny.mp4", druzyny=dr)
+    poz = pd.read_csv(tmp / "pozycje.csv")
+    assert set(poz.team) == {0, 1}
+    print("druzyny + tozsamosci + film:", out)
+
+
 if __name__ == "__main__":
     tmp = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp())
     tmp.mkdir(parents=True, exist_ok=True)
@@ -233,4 +258,5 @@ if __name__ == "__main__":
     test_detektor_preproc()
     test_filtr_duchow(tmp, det)
     test_mcbyte_i_film(tmp, det, prawda)
+    test_druzyny_tozsamosci(tmp, tmp / "wyniki" / "film" / "mot" / "tory.txt")
     print("OK", tmp)

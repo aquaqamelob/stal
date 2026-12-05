@@ -15,7 +15,8 @@ dependencies = ["numpy", "pandas", "scipy", "opencv-python", "tqdm", "torch", "t
 # McByte: SAM + Cutie przychodza z trackers[mask]; YOLOX bierze kod z klonu Deep-EIoU (stal.mot.detektor.przygotuj)
 mot = ["trackers[mask]>=2.7.1", "supervision", "thop", "loguru", "gdown"]
 kalibracja = ["pyyaml", "matplotlib", "shapely"]
-dev = ["pytest", "ultralytics", "trackers>=2.7.1"]
+druzyny = ["scikit-learn"]
+dev = ["pytest", "ultralytics", "trackers>=2.7.1", "scikit-learn"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

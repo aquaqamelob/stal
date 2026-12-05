@@ -6,8 +6,10 @@ Jeden pakiet `stal`, **każdy dział w osobnym folderze** (kod w `src/stal/<dzia
 |---|---|---|---|
 | kalibracja | `src/stal/kalibracja/` | PnLCalib + stabilizacja PTZ (kamera stoi, obraca się i zoomuje) | `calib.npz` — homografia na każdą klatkę |
 | zawodnicy | `src/stal/mot/` | YOLOX-X SportsMOT + **McByte z maskami SAM/Cutie + isolated**, w kawałkach ze wznawianiem | `tory.txt` (MOT) |
+| drużyny | `src/stal/druzyny/` | drużyny po kolorze: A / B / inny (sędziowie, liniowi, bramkarze) — kod kolegi (SteelVision) | `MOT_with_team.txt`, `ocena/` |
+| tożsamości | `src/stal/tozsamosci/` | sklejanie przerwanych torów w tożsamości (gid) — kod kolegi | `druzyny/tozsamosci/MOT_with_gid.txt` |
 | piłka | `src/stal/pilka/` | YOLO `.engine` + tor z homografią | `tor_pilki.csv` |
-| film | `src/stal/film/` | linie boiska z homografii + ramki i ID z McByte + **minimapa w prawym górnym rogu** | `film.mp4`, `pozycje.csv` |
+| film | `src/stal/film/` | linie boiska z homografii + ramki z McByte (kolor drużyny, numer = tożsamość) + **minimapa w prawym górnym rogu** | `film.mp4`, `pozycje.csv` |
 | wspólne | `src/stal/wspolne/` | odczyt/zapis wideo, homografia, linie boiska i minimapa, foldery wyników | — |
 
 Kod żyje w pakiecie, notebooki tylko go instalują (pip z gita) i wywołują.
@@ -83,6 +85,15 @@ gorsze surowe wyniki (p95 skoku 9.5 m vs 3.9 m), po stabilizacji identycznie.
   (działają na każdym `tory.txt`).
 
 Deep-EIoU (Python 3.7, `mot37/`) zostaje na `main`; v2 używa tylko kodu YOLOX z jego repo.
+
+## Drużyny i tożsamości (kod kolegi, SteelVision)
+
+`teams.py`, `ocena.py`, `dane.py` -> `src/stal/druzyny/`, `tozsamosci.py` -> `src/stal/tozsamosci/`. Logika bez zmian,
+zmienione tylko importy na pakietowe; jego dokumentacja w `README.md` każdego z tych folderów. Bez podań (nie ma
+jeszcze piłki), bez aplikacji Streamlit i bez jego testów regresji (liczą na materiałach z jego dysku).
+W notebooku krok 5: `teams` na `tory.txt` z McByte -> `ocena` (mozaiki A / B / inny) -> `tozsamosci`.
+Sędziowie i liniowi: zostają w trackingu, w drużynach dostają `team = -1` — film rysuje ich na szaro i nie
+pokazuje na minimapie.
 
 ## Film (`stal.film.sklej.renderuj`)
 
