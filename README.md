@@ -37,8 +37,12 @@ Zmierzone na T4, 1 minuta filmu 1080p/30 fps: detekcja 4.5 min (6.6 kl/s), McByt
   Ile procesów: ~5 GB GPU na proces (SAM + Cutie) i co najmniej 1 rdzeń CPU na proces; `'auto'` liczy to samo.
 - **Pilnowanie OOM**: McByte przy braku pamięci GPU po cichu przechodzi na samo IoU. Każde takie zdarzenie
   jest liczone (`klatek_bez_masek_oom` w `tory_info.json`) i zgłaszane — wtedy mniej procesów.
-- **Pomiar**: każdy kawałek wypisuje podział czasu (odczyt filmu / maski SAM+Cutie / reszta McByte) i szczyt
-  pamięci GPU. Najpierw patrz tu, potem przyspieszaj.
+- **Pomiar**: każdy kawałek wypisuje podział czasu (odczyt filmu / maski SAM+Cutie / reszta McByte), wnętrze
+  masek (sieć Cutie / SAM / Cutie na CPU — maski 1080p) i użycie GPU. Najpierw patrz tu, potem przyspieszaj.
+  Pomiar A100, 1 min stal10minut: maski 91% czasu, 6.4 kl/s, 3.6 GB na proces (bez masek 88 kl/s).
+- **`'auto'` liczby procesów**: pamięć GPU / 5 GB, nie więcej niż rdzeni CPU i 8.
+- **Opcje Cutie** (`MCBYTE_CUTIE`, np. `cutie_compile`, `cutie_channels_last`): z biblioteki, domyślnie wyłączone;
+  mogą minimalnie zmienić wynik — porównaj `porownaj()` z przebiegiem bez nich (osobne pliki dzięki nazwie).
 - **Detekcja**: dekodowanie i resize w wątku w tle (CPU liczy partię N+1, gdy GPU liczy N), normalizacja na GPU
   — wejście sieci bit w bit to samo (`test_detektor_preproc`). Log mówi, ile % czasu GPU czekało na klatki.
 - **Kontrola**: `stal.mot.mcbyte.porownaj(A, B)` = IDF1 torów B względem A. Każde ustawienie zapisuje

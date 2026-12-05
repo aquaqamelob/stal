@@ -44,12 +44,51 @@ WARIANTY = {
 }
 
 
-def nowy_tracker(wariant, fps, device="cuda"):
+GB_NA_PROCES = 5.0     # McByte z maskami: szczyt 3.6 GB (pomiar A100, stal10minut) + kontekst CUDA i zapas
+
+
+def nowy_tracker(wariant, fps, device="cuda", cutie=None):
+    """cutie: opcje wydajnosci Cutie z biblioteki (np. {"cutie_compile": True, "cutie_channels_last": True}).
+    Domyslnie wylaczone = wynik bit w bit jak bez nich; wlaczone moga minimalnie zmienic wynik (inne kernele),
+    wiec sprawdzaj porownaj() z przebiegiem bez nich."""
     from trackers import McByteMaskConfig, McByteTracker
     kw = dict(WARIANTY[wariant])
     if kw.get("enable_mask_manager"):
-        kw["mask_config"] = McByteMaskConfig(device=device)
+        kw["mask_config"] = McByteMaskConfig(device=device, **(cutie or {}))
     return McByteTracker(frame_rate=fps, **kw)
+
+
+def _profiluj_maski(mm, czasy, cuda):
+    """Rozbicie czasu masek: siec Cutie (krok), SAM (nowe maski), Cutie na CPU (maski w pelnej rozdzielczosci:
+    indeksowanie, rozbicie na maski binarne, pewnosci). Pomiar z synchronizacja GPU — wiadomo, co przyspieszac."""
+    import trackers.core.masks.cutie as cm
+    sync = (lambda: __import__("torch").cuda.synchronize()) if cuda else (lambda: None)
+
+    def mierz(fn, klucz, synchronizuj):
+        def w(*a, **k):
+            if synchronizuj:
+                sync()
+            t = time.time()
+            try:
+                return fn(*a, **k)
+            finally:
+                if synchronizuj:
+                    sync()
+                czasy[klucz] = czasy.get(klucz, 0.0) + time.time() - t
+        return w
+
+    prop, gen = getattr(mm, "mask_propagator", None), getattr(mm, "mask_generator", None)
+    if prop is not None and hasattr(prop, "processor"):
+        prop.processor.step = mierz(prop.processor.step, "cutie_siec", True)
+    if gen is not None:
+        gen.generate = mierz(gen.generate, "sam", True)
+    for nazwa in ("_output_prob_to_object_indexed_mask", "_indexed_mask_to_binary_masks",
+                  "_compute_mask_avg_prob_dict", "_binary_masks_to_indexed_mask"):
+        f = getattr(cm, nazwa, None)
+        if f is not None and not getattr(f, "_stal", False):
+            w = mierz(f, "cutie_cpu", False)
+            w._stal = True
+            setattr(cm, nazwa, w)
 
 
 class _LicznikOOM:
@@ -73,12 +112,15 @@ class _LicznikOOM:
         self.log.removeHandler(self.h)
 
 
-def _sledz_kawalek(wid, det, a, b, wariant, device, pasek=True):
+def _sledz_kawalek(wid, det, a, b, wariant, device, pasek=True, cutie=None):
     """McByte na klatkach [a, b). Zwraca (wiersze, czasy)."""
     import supervision as sv
-    tr = nowy_tracker(wariant, wid.fps, device)
+    from ..wspolne.gpu import MonitorGPU
+    tr = nowy_tracker(wariant, wid.fps, device, cutie)
     czasy = dict(odczyt=0.0, maski=0.0, mcbyte=0.0)
     mm = getattr(tr, "mask_manager", None)
+    if mm is not None:
+        _profiluj_maski(mm, czasy, str(device).startswith("cuda"))
     if mm is not None:                                 # pomiar samego SAM + Cutie
         oryg = mm.get_updated_masks
 
@@ -94,7 +136,7 @@ def _sledz_kawalek(wid, det, a, b, wariant, device, pasek=True):
     if pasek:
         it = tqdm(it, total=b - a, desc=f"McByte {a / wid.fps:.0f}-{b / wid.fps:.0f} s", mininterval=2)
     t_odczyt = time.time()
-    with _LicznikOOM() as oom:
+    with _LicznikOOM() as oom, MonitorGPU() as gpu:
         for f, img in it:
             xyxy, conf = det.dla(f)
             d = sv.Detections(xyxy=np.asarray(xyxy, np.float32).reshape(-1, 4),
@@ -112,7 +154,7 @@ def _sledz_kawalek(wid, det, a, b, wariant, device, pasek=True):
             for (x1, y1, x2, y2), tid, sc in zip(t.xyxy, t.tracker_id, c):
                 wiersze.append((f, int(tid), x1, y1, x2 - x1, y2 - y1, float(sc)))
     czasy["mcbyte"] -= czasy["maski"]                  # mcbyte = asocjacja + CMC + Kalman, bez masek
-    czasy.update(klatek=b - a, oom=oom.n)
+    czasy.update(klatek=b - a, oom=oom.n, gpu=gpu.opis())
     try:
         import torch
         if torch.cuda.is_available():
@@ -126,8 +168,15 @@ def opisz_czasy(c):
     tot = c["odczyt"] + c["maski"] + c["mcbyte"]
     s = (f"{c['klatek'] / max(tot, 1e-9):.2f} kl/s | odczyt filmu {100 * c['odczyt'] / tot:.0f}%, "
          f"maski SAM+Cutie {100 * c['maski'] / tot:.0f}%, reszta McByte {100 * c['mcbyte'] / tot:.0f}%")
+    if c["maski"] > 0 and "cutie_siec" in c:
+        reszta = c["maski"] - c.get("cutie_siec", 0) - c.get("sam", 0) - c.get("cutie_cpu", 0)
+        s += (f"\n    maski = siec Cutie {100 * c.get('cutie_siec', 0) / tot:.0f}%, SAM {100 * c.get('sam', 0) / tot:.0f}%, "
+              f"Cutie na CPU (maski 1080p) {100 * c.get('cutie_cpu', 0) / tot:.0f}%, reszta masek "
+              f"{100 * reszta / tot:.0f}% calego czasu")
     if "gpu_szczyt_gb" in c:
         s += f" | GPU szczyt {c['gpu_szczyt_gb']} GB"
+    if c.get("gpu"):
+        s += f" | {c['gpu']}"
     if c.get("oom"):
         s += f" | !!! {c['oom']} klatek bez masek (brak pamieci GPU) — zmniejsz liczbe procesow"
     return s
@@ -221,31 +270,33 @@ def _plik_kawalka(kat, wariant, s, e):
     return kat / f"k_{wariant}_{s:07d}_{e:07d}.txt"
 
 
-def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True, nazwa=None):
+def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True, nazwa=None, cutie=None):
     """Jeden kawalek: McByte na [a, e) (a = s - zakladka), zapis wierszy + czasow (json obok)."""
     wid = Wideo(film)
-    W, cz = _sledz_kawalek(wid, det, a, e, wariant, device, pasek)
+    W, cz = _sledz_kawalek(wid, det, a, e, wariant, device, pasek, cutie)
     p = _plik_kawalka(Path(kat), nazwa or wariant, s, e)
     zapisz_mot(p, W)
     p.with_suffix(".json").write_text(json.dumps(cz))
     return cz
 
 
-def _rownolegle(film, det, zadania, wariant, device, kat, n, nazwa):
+def _rownolegle(film, det, zadania, wariant, device, kat, n, nazwa, cutie=None):
     """Kawalki w n osobnych procesach (kazdy z wlasnym SAM/Cutie na tym samym GPU)."""
     import subprocess
     import sys
+    from ..wspolne.gpu import MonitorGPU
     if not det.zrodla:
         raise ValueError("rownolegle=N wymaga detekcji wczytanych z plikow (Detekcje.wczytaj / wykryj)")
     kolejka, biegnace, t0 = list(zadania), [], time.time()
     print(f"[McByte] {len(zadania)} kawalkow, {n} procesow naraz")
+    gpu = MonitorGPU().__enter__()
     while kolejka or biegnace:
         while kolejka and len(biegnace) < n:
             a, s, e = kolejka.pop(0)
             log = open(Path(kat) / f"log_{nazwa}_{s:07d}.txt", "w")
             cmd = [sys.executable, "-u", "-m", "stal.mot.mcbyte", "--film", str(film), "--a", str(a), "--s", str(s),
                    "--e", str(e), "--wariant", wariant, "--nazwa", nazwa, "--device", device, "--kat", str(kat),
-                   "--det", *det.zrodla]
+                   "--cutie", json.dumps(cutie or {}), "--det", *det.zrodla]
             biegnace.append((subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), s, e, log, time.time()))
         time.sleep(2)
         for b in list(biegnace):
@@ -259,11 +310,14 @@ def _rownolegle(film, det, zadania, wariant, device, kat, n, nazwa):
                 raise RuntimeError(f"kawalek {s}-{e} zakonczyl sie bledem:\n{ogon}")
             cz = json.loads(_plik_kawalka(Path(kat), nazwa, s, e).with_suffix(".json").read_text())
             print(f"[McByte] kawalek {s}-{e} gotowy po {(time.time() - ts) / 60:.1f} min: {opisz_czasy(cz)}")
-    print(f"[McByte] wszystkie kawalki: {(time.time() - t0) / 60:.1f} min")
+    gpu.__exit__()
+    kl = sum(e - a for a, s, e in zadania)
+    dt = time.time() - t0
+    print(f"[McByte] wszystkie kawalki: {dt / 60:.1f} min, razem {kl / dt:.1f} kl/s | {n} procesow: {gpu.opis()}")
 
 
 def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, zakladka_s=2.0, device="cuda",
-          rownolegle=1, nazwa=None):
+          rownolegle=1, nazwa=None, cutie=None):
     """McByte na klatkach [f0, f1) w kawalkach. rownolegle = ile kawalkow naraz (osobne procesy, ten sam wynik).
     nazwa: w nazwach plikow zamiast wariantu (np. 'maski_isolated_filtr', gdy detekcje sa filtrowane), zeby
     rozne wejscia nie mieszaly sie w cache kawalkow.
@@ -277,10 +331,10 @@ def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, z
     granice = [(s, min(f1, s + K)) for s in range(f0, f1, K)]
     zadania = [(max(f0, s - Z), s, e) for s, e in granice if not _plik_kawalka(kat, nazwa, s, e).exists()]
     if zadania and rownolegle > 1 and len(zadania) > 1:
-        _rownolegle(film, det, zadania, wariant, device, kat, rownolegle, nazwa)
+        _rownolegle(film, det, zadania, wariant, device, kat, rownolegle, nazwa, cutie)
     else:
         for a, s, e in zadania:
-            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat, nazwa=nazwa)
+            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat, nazwa=nazwa, cutie=cutie)
             print(f"[McByte] kawalek {s}-{e}: {opisz_czasy(cz)}")
             try:
                 import torch
@@ -297,7 +351,7 @@ def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, z
     zapisz_mot(kopia, W)
     info = dict(format="frame,id,x,y,w,h,score,-1,-1,-1", klatki="numer klatki FILMU od 0", film=Path(film).name,
                 fps=wid.fps, od_klatki=int(f0), do_klatki=int(f1), wariant=wariant, nazwa=nazwa, kawalek_s=kawalek_s,
-                zakladka_s=zakladka_s, kawalki=stat, klatek_bez_masek_oom=int(oom),
+                zakladka_s=zakladka_s, cutie=cutie or {}, kawalki=stat, klatek_bez_masek_oom=int(oom),
                 unikalne_id=int(len(np.unique(W[:, 1]))) if len(W) else 0, wierszy=int(len(W)))
     (out_dir / "tory_info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
     print(f"[McByte] tory: {info['unikalne_id']} ID, {len(W)} wierszy -> {tory} (kopia {kopia.name})")
@@ -332,6 +386,12 @@ def porownaj(A, B, min_iou=0.5):
                 id_A=len(ia), id_B=len(ib), wierszy_A=len(A), wierszy_B=len(B))
 
 
+def auto_procesy(wariant):
+    """Ile kawalkow naraz na tej karcie: ~5 GB GPU na proces z maskami (1.5 GB bez), nie wiecej niz rdzeni CPU, maks. 8."""
+    from ..wspolne.gpu import ile_procesow
+    return ile_procesow(GB_NA_PROCES if WARIANTY[wariant].get("enable_mask_manager") else 1.5)
+
+
 def metryki(W, fps, conf_hi=0.5):
     """Metryki zastepcze bez ground truth (jak w stal_mcbyte_test): porownuj warianty na tym samym fragmencie."""
     import pandas as pd
@@ -362,11 +422,12 @@ def _main(argv=None):
         p.add_argument(f"--{k}", type=int, required=True)
     p.add_argument("--wariant", default="maski_isolated")
     p.add_argument("--nazwa", default=None)
+    p.add_argument("--cutie", default="{}")
     p.add_argument("--device", default="cuda")
     p.add_argument("--kat", required=True)
     x = p.parse_args(argv)
     cz = policz_kawalek(x.film, Detekcje.wczytaj(x.det), x.a, x.s, x.e, x.wariant, x.device, x.kat, pasek=False,
-                        nazwa=x.nazwa)
+                        nazwa=x.nazwa, cutie=json.loads(x.cutie))
     print(opisz_czasy(cz))
 
 

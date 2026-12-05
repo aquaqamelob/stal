@@ -44,8 +44,11 @@ KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone sur
 # MOT
 MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test) | 'maski' | 'bez_masek' (10x szybszy)
 KAWALEK_MIN    = 2                  # McByte liczony i zapisywany co tyle minut filmu (wznawianie)
-MCBYTE_ROWNOLEGLE = 'auto'          # ile kawałków naraz (osobne procesy, TEN SAM wynik co po kolei); 'auto' z GPU i CPU
-                                    # przy teście 1 min ustaw KAWALEK_MIN = 0.5, żeby były 2 kawałki do równoległości
+MCBYTE_ROWNOLEGLE = 'auto'          # ile kawałków naraz (osobne procesy, TEN SAM wynik co po kolei); 'auto' = pamięć GPU / 5 GB,
+                                    # nie więcej niż rdzeni CPU i 8 (A100 40 GB: 8, L4: 4, T4: 2). Przy teście 1 min:
+                                    # KAWALEK_MIN = 0.25 -> 4 kawałki do równoległości
+MCBYTE_CUTIE   = {}                 # opcje wydajności Cutie, np. {'cutie_compile': True, 'cutie_channels_last': True}
+                                    # mogą minimalnie zmienić wynik -> sprawdź POROWNAJ_Z z przebiegiem bez nich
 FILTR_DUCHOW   = True               # odrzuc ramki niemożliwe dla człowieka (z homografii) i spoza boiska, zanim trafią do McByte
 POROWNAJ_Z     = None               # np. FOL.mot / 'tory_maski_isolated_k120s.txt' — IDF1 nowego wyniku względem starego
 DET_PARTIA     = 4                  # ile klatek naraz w YOLOX (A100: 8-16)
@@ -124,11 +127,12 @@ if (FOL.kalibracja / 'parametry.png').exists():
 import gc, json, torch
 from IPython.display import Image, display
 from stal.mot.mcbyte import wczytaj_mot, metryki, porownaj
-NAZWA = MCBYTE_WARIANT + ('_filtr' if FILTR_DUCHOW and CALIB.exists() else '')
+NAZWA = (MCBYTE_WARIANT + ('_filtr' if FILTR_DUCHOW and CALIB.exists() else '')
+         + ''.join('_' + k.replace('cutie_', '') for k, v in sorted(MCBYTE_CUTIE.items()) if v))
 TORY_W = FOL.mot / f'tory_{NAZWA}_k{60 * KAWALEK_MIN:g}s.txt'     # wynik tych ustawień
 if MCBYTE_ROWNOLEGLE == 'auto':
-    gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0
-    MCBYTE_ROWNOLEGLE = max(1, min(int(gb // 5), os.cpu_count() or 1, 4))   # ~5 GB GPU na proces SAM+Cutie
+    from stal.mot.mcbyte import auto_procesy
+    MCBYTE_ROWNOLEGLE = auto_procesy(MCBYTE_WARIANT)
 if ROBIC['mot'] and (NADPISZ or not TORY_W.exists()):
     from stal.mot.detektor import przygotuj as przygotuj_det, SportsYOLOX, wykryj
     from stal.mot.mcbyte import sledz
@@ -151,7 +155,7 @@ if ROBIC['mot'] and (NADPISZ or not TORY_W.exists()):
             p.unlink()
     print('McByte: procesów naraz', MCBYTE_ROWNOLEGLE)
     sledz(SRC, det, F0, F1, FOL.mot, wariant=MCBYTE_WARIANT, kawalek_s=60 * KAWALEK_MIN, zakladka_s=2.0,
-          device='cuda', rownolegle=MCBYTE_ROWNOLEGLE, nazwa=NAZWA)
+          device='cuda', rownolegle=MCBYTE_ROWNOLEGLE, nazwa=NAZWA, cutie=MCBYTE_CUTIE)
 elif TORY_W.exists():
     import shutil; shutil.copy(TORY_W, TORY)                       # tory.txt = wynik bieżących ustawień
     print('MOT: biorę gotowe tory', TORY_W.name)

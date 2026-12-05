@@ -20,45 +20,15 @@ Kazdy kawalek wypisuje podzial czasu i srednie uzycie GPU — wiadomo, co jest w
 import json
 import pickle
 import queue
-import subprocess
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
 
+from ..wspolne.gpu import MonitorGPU
+
 KONIEC = object()
-
-
-class MonitorGPU:
-    """nvidia-smi co `co_s` sekund w tle: srednie uzycie GPU [%] i maks. pamiec [GB]."""
-
-    def __init__(self, co_s=3.0):
-        self.util, self.mem, self.stop = [], [], threading.Event()
-        self.t = threading.Thread(target=self._praca, args=(co_s,), daemon=True)
-
-    def _praca(self, co_s):
-        while not self.stop.wait(co_s):
-            try:
-                o = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
-                                    "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
-                u, m = o.stdout.strip().splitlines()[0].split(",")
-                self.util.append(float(u))
-                self.mem.append(float(m) / 1024)
-            except Exception:
-                return
-
-    def __enter__(self):
-        self.t.start()
-        return self
-
-    def __exit__(self, *_):
-        self.stop.set()
-
-    def opis(self):
-        if not self.util:
-            return "GPU: brak pomiaru"
-        return f"GPU srednio {np.mean(self.util):.0f}% (maks. {max(self.util):.0f}%), pamiec do {max(self.mem):.1f} GB"
 
 
 def _watek(cel, *args):
