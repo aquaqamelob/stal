@@ -37,7 +37,8 @@ ROBIC = dict(kalibracja=True, mot=True, druzyny=True, film=True)   # wyłącz dz
 
 # kalibracja (ustawienia, które wygrały w kalibracja_pnlcalib_vs_nbjw)
 KAL_VOTE_EVERY = 5      # wolna kalibracja CPU co 5. klatkę, reszta z modelu PTZ
-KAL_STRIDE     = 1      # 2 = sieć na co 2. klatce (2x szybciej, interpolacja PTZ pomiędzy)
+KAL_STRIDE     = 1      # 2 = sieć na co 2. klatce (2x szybciej, interpolacja PTZ pomiędzy — to już zmienia wynik)
+KAL_PARTIA     = 8      # ile klatek naraz przez sieć (1 = jak w starym notatniku; A100/L4: 8-16, T4: 4-8)
 KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone surowe / cyjan stabilizowane)
 
 # MOT
@@ -98,11 +99,18 @@ print('wyniki:', FOL.korzen)"""),
     (KOD, """#@title 3. Kalibracja → calib.npz
 from IPython.display import Image, display
 if ROBIC['kalibracja'] and (NADPISZ or not CALIB.exists()):
+    import shutil
     from stal.kalibracja.pnlcalib import przygotuj
     from stal.kalibracja.kalibruj import uruchom
+    from stal.kalibracja.potok import porownaj_kalibracje
+    POPRZ = FOL.kalibracja / 'calib_poprzednia.npz'
+    if CALIB.exists():
+        shutil.copy(CALIB, POPRZ)                       # NADPISZ: stary wynik zostaje do porównania
     repo, w_kp, w_l = przygotuj('/content/PnLCalib', f'{WAGI}/pnlcalib')
     uruchom(SRC, FOL.kalibracja, repo, w_kp, w_l, start_s=START_S, dl_s=DL_S, fp16=True, pnl_refine=True,
-            vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO)
+            vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO, partia=KAL_PARTIA)
+    if POPRZ.exists():
+        print('różnica względem poprzedniej kalibracji [m na murawie]:', porownaj_kalibracje(POPRZ, CALIB))
 else:
     print('kalibracja: biorę gotową' if CALIB.exists() else 'kalibracja: wyłączona i brak calib.npz (film bez linii i minimapy)')
 if (FOL.kalibracja / 'summary.txt').exists():

@@ -63,7 +63,15 @@ sprawdź `porownaj` przed zmianą `KAWALEK_MIN`.
 `kalibruj.py` to `run_calib.py` z notatnika `kalibracja_pnlcalib_vs_nbjw` (na stal10minut: kamera x=-0.5, y=55.3 m,
 29 m nad murawą; skoki punktu na murawie po stabilizacji 0.02 / 0.18 m mediana / p95), plus fragment filmu
 (`--start_s`, `--dl_s`) i `start_frame` w `calib.npz`. Liczy się w osobnym procesie (kod PnLCalib importuje się po
-`chdir` jako `model`/`utils`), `uruchom()` przepisuje jego wyjście na żywo. NBJW wypadło z v2: te same wagi punktów,
+`chdir` jako `model`/`utils`), `uruchom()` przepisuje jego wyjście na żywo.
+
+Etap 1 (sieć + surowa kalibracja, ~99% czasu) to potok w 3 wątkach (`potok.py`): czytnik klatek, sieć w partiach
+po `KAL_PARTIA` klatek na GPU, kalibracja na CPU — GPU nie czeka na CPU i odwrotnie. Punkty z map ciepła idą na CPU
+jednym transferem na partię (wcześniej setki `.item()` na klatkę). Zapis co 60 s filmu w `kalibracja/etap1/`
+— po rozłączeniu liczy tylko brakujące kawałki. Każdy kawałek wypisuje podział czasu i średnie użycie GPU.
+Te same operacje i progi co w notatniku; partia 1 vs 2 na CPU dała identyczne punkty. W fp16 na GPU partia może
+minimalnie zmienić wynik (inny algorytm splotu) — notebook przy `NADPISZ` porównuje z poprzednią kalibracją
+w metrach na murawie (`porownaj_kalibracje`). NBJW wypadło z v2: te same wagi punktów,
 gorsze surowe wyniki (p95 skoku 9.5 m vs 3.9 m), po stabilizacji identycznie.
 
 ## Zawodnicy (`stal.mot`)

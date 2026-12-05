@@ -8,7 +8,8 @@ x=-0.5, y=55.3, wysokosc 29 m; skoki punktu na murawie 0.02 / 0.18 m po stabiliz
   - odczyt przez stal.wspolne.wideo (ten sam co MOT i film), wideo kontrolne tylko z --wideo.
 
 Przebiegi:
-  1/3 detekcja punktow (GPU) + kalibracja per klatka (CPU, oryginalny heuristic_voting co --vote_every)
+  1/3 detekcja punktow (GPU, partie po --partia) + kalibracja per klatka (CPU, oryginalny heuristic_voting co
+      --vote_every) — potok w watkach (stal.kalibracja.potok), kawalki co 60 s na dysk (wznawianie)
   2/3 jedna pozycja kamery + dopasowanie tylko obrotu i zoomu w kazdej klatce
   3/3 odrzucenie skokow + wygladzanie w czasie (+ render, jesli --wideo)
 
@@ -40,6 +41,8 @@ def argumenty(argv=None):
     p.add_argument("--vote_every", type=int, default=5,
                    help="oryginalna kalibracja (wolna, CPU) co N-ta przetworzona klatke")
     p.add_argument("--fp16", action="store_true")
+    p.add_argument("--partia", type=int, default=8, help="ile klatek naraz przez siec (GPU); 1 = jak w notatniku")
+    p.add_argument("--kawalek_s", type=float, default=60.0, help="etap 1 zapisywany co tyle sekund filmu (wznawianie)")
     p.add_argument("--mode", choices=["ptz", "smooth"], default="ptz")
     p.add_argument("--smooth_sigma", type=float, default=4.0, help="wygladzanie w klatkach (0 = brak)")
     p.add_argument("--outlier_deg", type=float, default=1.5)
@@ -69,7 +72,6 @@ def main(argv=None):
     import torch
     import yaml
     import torchvision.transforms as T
-    import torchvision.transforms.functional as TF
     from model.cls_hrnet import get_cls_net
     from model.cls_hrnet_l import get_cls_net as get_cls_net_l
     from utils.utils_calib import FramebyFrameCalib, rotation_matrix_to_pan_tilt_roll
@@ -85,8 +87,13 @@ def main(argv=None):
         m.load_state_dict(torch.load(w, map_location=dev))
         return m.to(dev).eval()
 
-    model = load(get_cls_net, "config/hrnetv2_w48.yaml", a.weights_kp)
-    model_l = load(get_cls_net_l, "config/hrnetv2_w48_l.yaml", a.weights_line)
+    modele = {}
+
+    def zaladuj():                        # dopiero gdy jest cos do policzenia (wznowienie = bez ladowania sieci)
+        if not modele:
+            modele["kp"] = load(get_cls_net, "config/hrnetv2_w48.yaml", a.weights_kp)
+            modele["l"] = load(get_cls_net_l, "config/hrnetv2_w48_l.yaml", a.weights_line)
+        return modele["kp"], modele["l"]
     resize = T.Resize((540, 960))
 
     wid = Wideo(inp)
@@ -98,56 +105,12 @@ def main(argv=None):
     print(f"Wideo: {W}x{H} @ {fps:.2f} fps, klatki {F0}..{F1 - 1} ({(F1 - F0) / fps:.0f} s) | PnLCalib "
           f"mode={a.mode} device={dev} stride={a.stride} vote_every={a.vote_every}")
 
-    cam = FramebyFrameCalib(iwidth=W, iheight=H, denormalize=True)
-
-    def sync():
-        if dev.startswith("cuda"):
-            torch.cuda.synchronize()
-
-    # ---------------- 1/3: detekcja + surowa kalibracja ----------------
-    # recs[k]['i'] = indeks wzgledny (klatka filmu - F0)
-    recs, tm = [], dict(siec=0., punkty=0., kalibracja=0.)
-    nproc = 0
-    for f, fr in tqdm(wid.klatki(F0, F1, a.stride), total=(F1 - F0 + a.stride - 1) // a.stride,
-                      desc="1/3 detekcja+kalibracja", unit="kl", mininterval=2):
-        t0 = time.time()
-        x = TF.to_tensor(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(dev)
-        if x.shape[-1] != 960:
-            x = resize(x)
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=a.fp16 and dev.startswith("cuda")):
-            hm = model(x).float()
-            hml = model_l(x).float()
-        sync()
-        t1 = time.time()
-        kpd = coords_to_dict(get_keypoints_from_heatmap_batch_maxpool(hm[:, :-1, :, :]), threshold=a.kp_threshold)
-        lnd = coords_to_dict(get_keypoints_from_heatmap_batch_maxpool_l(hml[:, :-1, :, :]),
-                             threshold=a.line_threshold)
-        k2, l2 = complete_keypoints(kpd[0], lnd[0], w=960, h=540, normalize=True)
-        cam.update(k2, l2)
-        corr = np.array([[v["xi"], v["yi"], v["xw"], v["yw"], v["zw"]] for v in cam.subsets["full"].values()],
-                        dtype=float).reshape(-1, 5)
-        t2 = time.time()
-        raw = None
-        if nproc % a.vote_every == 0:
-            try:
-                res = cam.heuristic_voting(refine_lines=a.pnl_refine)
-            except Exception:
-                res = None
-            if res is not None and res.get("cam_params") is not None:
-                cp = res["cam_params"]
-                raw = dict(R=np.array(cp["rotation_matrix"], float), f=float(cp["x_focal_length"]),
-                           fy=float(cp["y_focal_length"]), pp=np.array(cp["principal_point"], float),
-                           C=np.array(cp["position_meters"], float), err=float(res["rep_err"]))
-        t3 = time.time()
-        tm["siec"] += t1 - t0
-        tm["punkty"] += t2 - t1
-        tm["kalibracja"] += t3 - t2
-        recs.append(dict(i=f - F0, corr=corr, raw=raw))
-        nproc += 1
+    # ---------------- 1/3: detekcja + surowa kalibracja (partie, potok, kawalki ze wznawianiem) ----------------
+    from .potok import etap1
+    recs = etap1(a, wid, F0, F1, dev, zaladuj, resize, FramebyFrameCalib, out,
+                 dict(get_kp=get_keypoints_from_heatmap_batch_maxpool, get_kp_l=get_keypoints_from_heatmap_batch_maxpool_l,
+                      complete=complete_keypoints, to_dict=coords_to_dict))
     NF = F1 - F0
-    tot = sum(tm.values())
-    print("Czas na przetworzona klatke: " + ", ".join(f"{k} {v / max(nproc, 1) * 1000:.0f} ms" for k, v in tm.items())
-          + f"  -> {nproc / max(tot, 1e-9):.2f} kl/s")
 
     # ---------------- geometria ----------------
     def proj(R, f, C, X, pp, fy=None):
@@ -366,12 +329,12 @@ def main(argv=None):
 
 
 def uruchom(film, out_dir, repo, wagi_kp, wagi_linie, start_s=0.0, dl_s=0.0, fp16=True, pnl_refine=True,
-            vote_every=5, stride=1, smooth_sigma=4.0, wideo=False, dodatkowe=()):
+            vote_every=5, stride=1, smooth_sigma=4.0, wideo=False, partia=8, dodatkowe=()):
     """Odpala kalibracje w osobnym procesie i przepisuje jego wyjscie na zywo (pasek postepu w Colabie)."""
     cmd = [sys.executable, "-u", "-m", "stal.kalibracja.kalibruj", "--repo", repo, "--weights_kp", wagi_kp,
            "--weights_line", wagi_linie, "--input", str(film), "--out_dir", str(out_dir),
            "--start_s", str(start_s), "--dl_s", str(dl_s), "--vote_every", str(vote_every),
-           "--stride", str(stride), "--smooth_sigma", str(smooth_sigma)]
+           "--stride", str(stride), "--smooth_sigma", str(smooth_sigma), "--partia", str(partia)]
     cmd += ["--fp16"] * fp16 + ["--pnl_refine"] * pnl_refine + ["--wideo"] * wideo + list(dodatkowe)
     print("$", " ".join(cmd))
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as pr:
