@@ -98,6 +98,27 @@ def test_homografia_start_frame(tmp):
     print("homografia start_frame: ok")
 
 
+def test_filtr_duchow(tmp, det):
+    """Duch = ramka 200x260 px na trawie (jak YOLOX na stal10minut) i ramka na trybunach -> odrzucone;
+    prawdziwi zawodnicy (takze ucieci krawedzia kadru) zostaja."""
+    hp = Homografia(tmp / "prawda.npz")
+    u = hp.pitch2img([40], [[0.0, 20.0]])[0]
+    duch = [u[0] - 100, u[1] - 260, u[0] + 100, u[1]]
+    trybuny = hp.pitch2img([40], [[0.0, -60.0]])[0]
+    tryb = [trybuny[0] - 8, trybuny[1] - 30, trybuny[0] + 8, trybuny[1]]
+    ucieta = [W - 12, 300, W - 1, 315]                    # zawodnik wychodzi z kadru: 15 px, stopy niewidoczne
+    F = np.r_[det.frame, 40, 40, 40]
+    B = np.r_[det.xyxy, np.array([duch, tryb, ucieta], np.float32)]
+    Cf = np.r_[det.conf, 0.7, 0.8, 0.6]
+    d = Detekcje(F, B, Cf)
+    nowe, odrz, st = d.filtruj(Homografia(tmp / "prawda.npz"))
+    print("filtr:", st)
+    gdzie = [int(np.flatnonzero((d.xyxy == np.float32(b)).all(1))[0]) for b in (duch, tryb, ucieta)]
+    assert odrz[gdzie[0]] and odrz[gdzie[1]] and not odrz[gdzie[2]], odrz[gdzie]
+    assert odrz.sum() == 2, "filtr wyrzucil prawdziwego zawodnika"
+    assert len(nowe) == len(det) + 1
+
+
 def test_dopasuj_zakladke():
     a = np.array([[0, 7, 10, 10, 20, 40, 1], [0, 8, 100, 10, 20, 40, 1], [1, 7, 11, 10, 20, 40, 1]], float)
     b = np.array([[0, 1, 101, 10, 20, 40, 1], [0, 2, 10, 11, 20, 40, 1], [1, 2, 11, 11, 20, 40, 1]], float)
@@ -210,5 +231,6 @@ if __name__ == "__main__":
     test_homografia_start_frame(tmp)
     test_dopasuj_zakladke()
     test_detektor_preproc()
+    test_filtr_duchow(tmp, det)
     test_mcbyte_i_film(tmp, det, prawda)
     print("OK", tmp)

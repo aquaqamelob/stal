@@ -72,6 +72,13 @@ gorsze surowe wyniki (p95 skoku 9.5 m vs 3.9 m), po stabilizacji identycznie.
   1 min: 70 ID vs 71), `maski`, `bez_masek`. Kawałki po `KAWALEK_MIN` min z 2 s zakładki: świeży tracker
   rozgrzewa się na zakładce, a jego ID są dopasowane do poprzedniego kawałka po IoU ramek (algorytm węgierski,
   średnie IoU ≥ 0.5 w ≥ 30% klatek zakładki). `tory_info.json` mówi, ile ID przeszło przez każdą granicę.
+- **Filtr duchów** (`Detekcje.filtruj`, `FILTR_DUCHOW` w notebooku): przed McByte odrzuca ramki niemożliwe dla
+  człowieka — wysokość z homografii (px na metr przy stopach) poza 0.6-4.5 m albo szerokość > 3.5 m — i stopy
+  dalej niż 5 m za linią boiska. Na stal10minut (1 min) YOLOX dawał prostokąty ~200x260 px na pustej trawie
+  (conf do 0.7) tam, gdzie zawodnik ma 50 px: 12 z 70 ID McByte to były wyłącznie takie duchy, a filtr nie dotyka
+  żadnego prawdziwego toru (sprawdzone na torach z tego przebiegu). Ramki ucięte krawędzią kadru nie są
+  odrzucane jako „za małe”. Kontrola: `mot/odrzucone.jpg` (mozaika odrzuconych, czerwona ramka).
+  Sędziowie i liniowi zostają w trackingu (zasłaniają zawodników) — odrzuca się ich później kolorem.
 - `diagnoza.py`, `scalanie.py`: bez zmian — metryki bez ground truth i sklejanie przerwanych torów po murawie
   (działają na każdym `tory.txt`).
 

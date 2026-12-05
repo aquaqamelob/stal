@@ -146,6 +146,43 @@ class Detekcje:
         d.zrodla = [str(p) for p in sciezki]          # rownolegle kawalki McByte czytaja detekcje z tych plikow
         return d
 
+    def filtruj(self, hom, min_wys_m=0.6, max_wys_m=4.5, max_szer_m=3.5, margines_m=5.0, zapisz=None):
+        """Odrzuca ramki niemozliwe dla czlowieka, z homografii (stopy = dol-srodek ramki):
+          - wysokosc / szerokosc w metrach poza [min_wys_m, max_wys_m] / > max_szer_m — "duchy": YOLOX
+            widzi na trawie prostokat 200x260 px tam, gdzie zawodnik ma 50 px (stal10minut: 13 z 70 ID),
+          - stopy dalej niz margines_m poza linia boiska (trybuny, parking).
+        Skala: px na metr przy stopach (jak srednica pilki w homografii). Przy kamerze z gory zawodnik
+        wychodzi 1.4-2.3 m, wiec progi sa luzne — odrzucamy tylko rzeczy kilka razy za duze.
+        Klatki bez kalibracji: bez filtra. Zwraca (nowe Detekcje, maska odrzuconych, statystyka)."""
+        from ..wspolne.boisko import na_boisku
+        b, f = self.xyxy.astype(np.float64), self.frame
+        uv = np.c_[(b[:, 0] + b[:, 2]) / 2, b[:, 3]]
+        ok_h = hom.ma(f)
+        pxm = np.full(len(f), np.nan)
+        pxm[ok_h] = hom.srednica_px(f[ok_h], uv[ok_h], d=1.0)
+        wys, szer = (b[:, 3] - b[:, 1]) / pxm, (b[:, 2] - b[:, 0]) / pxm
+        xy = np.full((len(f), 2), np.nan)
+        xy[ok_h] = hom.img2pitch(f[ok_h], uv[ok_h])
+        # ramka ucieta krawedzia kadru (zawodnik wchodzi/wychodzi): stopy niewidoczne, wiec "za mala" nic nie znaczy
+        W, H = hom.wh if hom.wh else (np.inf, np.inf)
+        przy_krawedzi = (b[:, 0] <= 2) | (b[:, 1] <= 2) | (b[:, 2] >= W - 3) | (b[:, 3] >= H - 3)
+        z_rozmiaru = ok_h & ((wys > max_wys_m) | ((wys < min_wys_m) & ~przy_krawedzi) | (szer > max_szer_m))
+        z_miejsca = ok_h & np.isfinite(xy).all(1) & ~na_boisku(np.nan_to_num(xy), margines_m) & ~z_rozmiaru
+        odrz = z_rozmiaru | z_miejsca
+        stat = dict(wszystkich=int(len(f)), bez_kalibracji=int((~ok_h).sum()), za_duze_lub_za_male=int(z_rozmiaru.sum()),
+                    poza_boiskiem=int(z_miejsca.sum()), pewnych_odrzuconych=int((odrz & (self.conf >= 0.5)).sum()),
+                    progi=dict(min_wys_m=min_wys_m, max_wys_m=max_wys_m, max_szer_m=max_szer_m, margines_m=margines_m))
+        nowe = Detekcje(self.frame[~odrz], self.xyxy[~odrz], self.conf[~odrz])
+        if zapisz is not None:
+            zapisz = Path(zapisz)
+            tmp = zapisz.with_suffix(".tmp.npz")
+            np.savez(tmp, frame=nowe.frame, xyxy=nowe.xyxy, conf=nowe.conf)
+            os.replace(tmp, zapisz)
+            nowe.zrodla = [str(zapisz)]
+        nowe.wys_m = wys[~odrz]
+        self.wys_m, self.szer_m = wys, szer
+        return nowe, odrz, stat
+
     def dla(self, f):
         if f not in self._zakres:
             return np.zeros((0, 4), np.float32), np.zeros(0, np.float32)
@@ -248,3 +285,41 @@ def wykryj(film, out_dir, detektor, f0, f1, kawalek_s=60, partia=4):
     n = f1 - f0
     print(f"[detekcja] klatki {f0}..{f1 - 1}: {len(d)} ramek, srednio {len(d) / max(n, 1):.1f} na klatke")
     return d
+
+
+def mozaika_odrzuconych(film, det, odrz, sciezka, n=40, min_conf=0.5, seed=0):
+    """Wycinki odrzuconych ramek (najpierw pewne, conf >= min_conf) z kontekstem — do obejrzenia,
+    czy filtr nie wyrzuca prawdziwych zawodnikow. Zielone tlo w ramce = dobrze odrzucone."""
+    idx = np.flatnonzero(odrz & (det.conf >= min_conf))
+    if not len(idx):
+        idx = np.flatnonzero(odrz)
+    if not len(idx):
+        return None
+    idx = np.sort(np.random.default_rng(seed).choice(idx, min(n, len(idx)), replace=False))
+    potrzebne = {}
+    for i in idx:
+        potrzebne.setdefault(int(det.frame[i]), []).append(i)
+    wid, kafle, K = Wideo(film), [], 200
+    for f, img in wid.klatki(min(potrzebne), max(potrzebne) + 1):
+        for i in potrzebne.get(f, []):
+            x1, y1, x2, y2 = det.xyxy[i].astype(int)
+            w, h = x2 - x1, y2 - y1
+            m = int(0.5 * max(w, h)) + 20
+            X1, Y1, X2, Y2 = max(0, x1 - m), max(0, y1 - m), min(wid.W, x2 + m), min(wid.H, y2 + m)
+            c = img[Y1:Y2, X1:X2].copy()
+            cv2.rectangle(c, (x1 - X1, y1 - Y1), (x2 - X1, y2 - Y1), (0, 0, 255), 2)
+            sk = K / max(c.shape[:2])
+            c = cv2.resize(c, (max(1, int(c.shape[1] * sk)), max(1, int(c.shape[0] * sk))))
+            kaf = np.zeros((K + 22, K, 3), np.uint8)
+            kaf[:c.shape[0], :c.shape[1]] = c
+            opis = f"kl {f} c{det.conf[i]:.2f}"
+            if getattr(det, "wys_m", None) is not None:
+                opis += f" {det.wys_m[i]:.1f}m"
+            cv2.putText(kaf, opis, (3, K + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+            kafle.append(kaf)
+    kol = 8
+    while len(kafle) % kol:
+        kafle.append(np.zeros_like(kafle[0]))
+    mozaika = np.vstack([np.hstack(kafle[r:r + kol]) for r in range(0, len(kafle), kol)])
+    cv2.imwrite(str(sciezka), mozaika)
+    return str(sciezka)

@@ -44,6 +44,7 @@ MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test)
 KAWALEK_MIN    = 2                  # McByte liczony i zapisywany co tyle minut filmu (wznawianie)
 MCBYTE_ROWNOLEGLE = 'auto'          # ile kawałków naraz (osobne procesy, TEN SAM wynik co po kolei); 'auto' z GPU i CPU
                                     # przy teście 1 min ustaw KAWALEK_MIN = 0.5, żeby były 2 kawałki do równoległości
+FILTR_DUCHOW   = True               # odrzuc ramki niemożliwe dla człowieka (z homografii) i spoza boiska, zanim trafią do McByte
 POROWNAJ_Z     = None               # np. FOL.mot / 'tory_maski_isolated_k120s.txt' — IDF1 nowego wyniku względem starego
 DET_PARTIA     = 4                  # ile klatek naraz w YOLOX (A100: 8-16)
 
@@ -110,10 +111,12 @@ if (FOL.kalibracja / 'parametry.png').exists():
 
     (MD, "## Dział 2: zawodnicy (YOLOX-X SportsMOT + McByte)"),
 
-    (KOD, """#@title 4. Detekcja (raz, cache co 60 s) + McByte w kawałkach → tory.txt
+    (KOD, """#@title 4. Detekcja (raz, cache co 60 s) + filtr duchów + McByte w kawałkach → tory.txt
 import gc, json, torch
+from IPython.display import Image, display
 from stal.mot.mcbyte import wczytaj_mot, metryki, porownaj
-TORY_W = FOL.mot / f'tory_{MCBYTE_WARIANT}_k{60 * KAWALEK_MIN:g}s.txt'     # wynik tych ustawień
+NAZWA = MCBYTE_WARIANT + ('_filtr' if FILTR_DUCHOW and CALIB.exists() else '')
+TORY_W = FOL.mot / f'tory_{NAZWA}_k{60 * KAWALEK_MIN:g}s.txt'     # wynik tych ustawień
 if MCBYTE_ROWNOLEGLE == 'auto':
     gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0
     MCBYTE_ROWNOLEGLE = max(1, min(int(gb // 5), os.cpu_count() or 1, 4))   # ~5 GB GPU na proces SAM+Cutie
@@ -124,12 +127,22 @@ if ROBIC['mot'] and (NADPISZ or not TORY_W.exists()):
     detektor = SportsYOLOX(deep, ckpt, device='cuda', fp16=True)
     det = wykryj(SRC, FOL.mot, detektor, F0, F1, kawalek_s=60, partia=DET_PARTIA)
     del detektor; gc.collect(); torch.cuda.empty_cache()           # GPU dla SAM/Cutie
+    if FILTR_DUCHOW and CALIB.exists():
+        from stal.mot.detektor import mozaika_odrzuconych
+        from stal.wspolne.homografia import Homografia
+        det_cala = det
+        det, odrz, st = det_cala.filtruj(Homografia.dla_filmu(CALIB, wid.W, wid.H),
+                                         zapisz=FOL.mot / 'detekcje' / 'filtr.npz')
+        print('filtr duchów:', st)
+        m = mozaika_odrzuconych(SRC, det_cala, odrz, FOL.mot / 'odrzucone.jpg')
+        if m:
+            display(Image(m, width=1100))       # czerwona ramka na samej trawie = dobrze odrzucone
     if NADPISZ:
-        for p in (FOL.mot / 'kawalki').glob(f'k_{MCBYTE_WARIANT}_*'):
+        for p in (FOL.mot / 'kawalki').glob(f'k_{NAZWA}_*'):
             p.unlink()
     print('McByte: procesów naraz', MCBYTE_ROWNOLEGLE)
     sledz(SRC, det, F0, F1, FOL.mot, wariant=MCBYTE_WARIANT, kawalek_s=60 * KAWALEK_MIN, zakladka_s=2.0,
-          device='cuda', rownolegle=MCBYTE_ROWNOLEGLE)
+          device='cuda', rownolegle=MCBYTE_ROWNOLEGLE, nazwa=NAZWA)
 elif TORY_W.exists():
     import shutil; shutil.copy(TORY_W, TORY)                       # tory.txt = wynik bieżących ustawień
     print('MOT: biorę gotowe tory', TORY_W.name)

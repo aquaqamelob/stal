@@ -221,17 +221,17 @@ def _plik_kawalka(kat, wariant, s, e):
     return kat / f"k_{wariant}_{s:07d}_{e:07d}.txt"
 
 
-def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True):
+def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True, nazwa=None):
     """Jeden kawalek: McByte na [a, e) (a = s - zakladka), zapis wierszy + czasow (json obok)."""
     wid = Wideo(film)
     W, cz = _sledz_kawalek(wid, det, a, e, wariant, device, pasek)
-    p = _plik_kawalka(Path(kat), wariant, s, e)
+    p = _plik_kawalka(Path(kat), nazwa or wariant, s, e)
     zapisz_mot(p, W)
     p.with_suffix(".json").write_text(json.dumps(cz))
     return cz
 
 
-def _rownolegle(film, det, zadania, wariant, device, kat, n):
+def _rownolegle(film, det, zadania, wariant, device, kat, n, nazwa):
     """Kawalki w n osobnych procesach (kazdy z wlasnym SAM/Cutie na tym samym GPU)."""
     import subprocess
     import sys
@@ -242,9 +242,9 @@ def _rownolegle(film, det, zadania, wariant, device, kat, n):
     while kolejka or biegnace:
         while kolejka and len(biegnace) < n:
             a, s, e = kolejka.pop(0)
-            log = open(Path(kat) / f"log_{wariant}_{s:07d}.txt", "w")
+            log = open(Path(kat) / f"log_{nazwa}_{s:07d}.txt", "w")
             cmd = [sys.executable, "-u", "-m", "stal.mot.mcbyte", "--film", str(film), "--a", str(a), "--s", str(s),
-                   "--e", str(e), "--wariant", wariant, "--device", device, "--kat", str(kat),
+                   "--e", str(e), "--wariant", wariant, "--nazwa", nazwa, "--device", device, "--kat", str(kat),
                    "--det", *det.zrodla]
             biegnace.append((subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), s, e, log, time.time()))
         time.sleep(2)
@@ -257,43 +257,46 @@ def _rownolegle(film, det, zadania, wariant, device, kat, n):
             if pr.returncode:
                 ogon = Path(log.name).read_text()[-2000:]
                 raise RuntimeError(f"kawalek {s}-{e} zakonczyl sie bledem:\n{ogon}")
-            cz = json.loads(_plik_kawalka(Path(kat), wariant, s, e).with_suffix(".json").read_text())
+            cz = json.loads(_plik_kawalka(Path(kat), nazwa, s, e).with_suffix(".json").read_text())
             print(f"[McByte] kawalek {s}-{e} gotowy po {(time.time() - ts) / 60:.1f} min: {opisz_czasy(cz)}")
     print(f"[McByte] wszystkie kawalki: {(time.time() - t0) / 60:.1f} min")
 
 
 def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, zakladka_s=2.0, device="cuda",
-          rownolegle=1):
+          rownolegle=1, nazwa=None):
     """McByte na klatkach [f0, f1) w kawalkach. rownolegle = ile kawalkow naraz (osobne procesy, ten sam wynik).
-    Zwraca sciezke tory.txt (kopia: tory_<wariant>_k<kawalek>s.txt, zeby porownac ustawienia)."""
+    nazwa: w nazwach plikow zamiast wariantu (np. 'maski_isolated_filtr', gdy detekcje sa filtrowane), zeby
+    rozne wejscia nie mieszaly sie w cache kawalkow.
+    Zwraca sciezke tory.txt (kopia: tory_<nazwa>_k<kawalek>s.txt, zeby porownac ustawienia)."""
+    nazwa = nazwa or wariant
     wid = Wideo(film)
     out_dir = Path(out_dir)
     kat = out_dir / "kawalki"
     kat.mkdir(parents=True, exist_ok=True)
     K, Z = max(1, int(round(kawalek_s * wid.fps))), int(round(zakladka_s * wid.fps))
     granice = [(s, min(f1, s + K)) for s in range(f0, f1, K)]
-    zadania = [(max(f0, s - Z), s, e) for s, e in granice if not _plik_kawalka(kat, wariant, s, e).exists()]
+    zadania = [(max(f0, s - Z), s, e) for s, e in granice if not _plik_kawalka(kat, nazwa, s, e).exists()]
     if zadania and rownolegle > 1 and len(zadania) > 1:
-        _rownolegle(film, det, zadania, wariant, device, kat, rownolegle)
+        _rownolegle(film, det, zadania, wariant, device, kat, rownolegle, nazwa)
     else:
         for a, s, e in zadania:
-            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat)
+            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat, nazwa=nazwa)
             print(f"[McByte] kawalek {s}-{e}: {opisz_czasy(cz)}")
             try:
                 import torch
                 torch.cuda.empty_cache()
             except Exception:
                 pass
-    kawalki = [(s, e, wczytaj_mot(_plik_kawalka(kat, wariant, s, e))) for s, e in granice]
-    oom = sum(json.loads(_plik_kawalka(kat, wariant, s, e).with_suffix(".json").read_text()).get("oom", 0)
-              for s, e in granice if _plik_kawalka(kat, wariant, s, e).with_suffix(".json").exists())
+    kawalki = [(s, e, wczytaj_mot(_plik_kawalka(kat, nazwa, s, e))) for s, e in granice]
+    oom = sum(json.loads(_plik_kawalka(kat, nazwa, s, e).with_suffix(".json").read_text()).get("oom", 0)
+              for s, e in granice if _plik_kawalka(kat, nazwa, s, e).with_suffix(".json").exists())
     W, stat = sklej(kawalki)
     tory = out_dir / "tory.txt"
     zapisz_mot(tory, W)
-    kopia = out_dir / f"tory_{wariant}_k{kawalek_s:g}s.txt"
+    kopia = out_dir / f"tory_{nazwa}_k{kawalek_s:g}s.txt"
     zapisz_mot(kopia, W)
     info = dict(format="frame,id,x,y,w,h,score,-1,-1,-1", klatki="numer klatki FILMU od 0", film=Path(film).name,
-                fps=wid.fps, od_klatki=int(f0), do_klatki=int(f1), wariant=wariant, kawalek_s=kawalek_s,
+                fps=wid.fps, od_klatki=int(f0), do_klatki=int(f1), wariant=wariant, nazwa=nazwa, kawalek_s=kawalek_s,
                 zakladka_s=zakladka_s, kawalki=stat, klatek_bez_masek_oom=int(oom),
                 unikalne_id=int(len(np.unique(W[:, 1]))) if len(W) else 0, wierszy=int(len(W)))
     (out_dir / "tory_info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
@@ -358,10 +361,12 @@ def _main(argv=None):
     for k in ("a", "s", "e"):
         p.add_argument(f"--{k}", type=int, required=True)
     p.add_argument("--wariant", default="maski_isolated")
+    p.add_argument("--nazwa", default=None)
     p.add_argument("--device", default="cuda")
     p.add_argument("--kat", required=True)
     x = p.parse_args(argv)
-    cz = policz_kawalek(x.film, Detekcje.wczytaj(x.det), x.a, x.s, x.e, x.wariant, x.device, x.kat, pasek=False)
+    cz = policz_kawalek(x.film, Detekcje.wczytaj(x.det), x.a, x.s, x.e, x.wariant, x.device, x.kat, pasek=False,
+                        nazwa=x.nazwa)
     print(opisz_czasy(cz))
 
 
