@@ -1,1 +1,2 @@
-"""stal.mot — pomoc dla trackera zawodnikow (Deep-EIoU) z homografii: diagnoza i sklejanie torow."""
+"""stal.mot — zawodnicy: detektor YOLOX-X (SportsMOT, wagi z Deep-EIoU) + McByte (maski SAM/Cutie + isolated),
+w kawalkach ze wznawianiem; diagnoza i sklejanie torow po murawie (homografia)."""

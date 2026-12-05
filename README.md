@@ -1,27 +1,89 @@
-# stal — analiza meczu Stali Rzeszów
+# stal — analiza meczu Stali Rzeszów (gałąź v2)
 
-Jeden pakiet `stal`, moduły jako podpakiety:
-- **`stal.pilka`** + `notebooks/pilka.ipynb`: piłka (YOLO `.engine`) z homografią,
-- **`stal.mot`** + `mot37/` + `notebooks/mot.ipynb`: zawodnicy, Deep-EIoU (Python 3.7) z pomocą homografii.
+Jeden pakiet `stal`, **każdy dział w osobnym folderze** (kod w `src/stal/<dział>/`, wyniki w `<film>/<dział>/` na Dysku):
 
-Docelowo obok: `stal.homografia` (kalibracja), `stal.interpretacja`.
+| dział | folder | co robi | wynik |
+|---|---|---|---|
+| kalibracja | `src/stal/kalibracja/` | PnLCalib + stabilizacja PTZ (kamera stoi, obraca się i zoomuje) | `calib.npz` — homografia na każdą klatkę |
+| zawodnicy | `src/stal/mot/` | YOLOX-X SportsMOT + **McByte z maskami SAM/Cutie + isolated**, w kawałkach ze wznawianiem | `tory.txt` (MOT) |
+| piłka | `src/stal/pilka/` | YOLO `.engine` + tor z homografią | `tor_pilki.csv` |
+| film | `src/stal/film/` | linie boiska z homografii + ramki i ID z McByte + **minimapa w prawym górnym rogu** | `film.mp4`, `pozycje.csv` |
+| wspólne | `src/stal/wspolne/` | odczyt/zapis wideo, homografia, linie boiska i minimapa, foldery wyników | — |
+
 Kod żyje w pakiecie, notebooki tylko go instalują (pip z gita) i wywołują.
 
 ## Uruchomienie (Colab)
 
 1. Colab → klucz (*Secrets*) → `GITHUB_TOKEN` = token GitHuba z dostępem do odczytu tego repo
    (fine-grained, *Contents: Read-only*), włącz „Notebook access”.
-2. `ball.pt` → `MyDrive/stal/ball_model/ball.pt`; `calib.npz` z notatnika kalibracji → `MyDrive/stal/0/wyniki/`.
-3. Otwórz `notebooks/pilka.ipynb` (Colab → File → Open notebook → GitHub) i uruchamiaj komórki po kolei.
-   Komórka 2 robi `pip install "stal @ git+https://github.com/aquaqamelob/stal.git@main"`.
+2. Otwórz **`notebooks/stal_v2.ipynb`** (Colab → File → Open notebook → GitHub → gałąź `v2`),
+   Runtime → GPU, *Run all*. Ustawienia w komórce 1 (film, fragment `START_S`/`DL_S`, które działy liczyć).
+3. Wyniki: `MyDrive/stal/wyniki/<film>[_od<start>s_<dł>s]/{kalibracja,mot,film}/`.
 
-We własnym kodzie:
-```python
-from stal.pilka.tor import sledz, Param
-from stal.pilka.homografia import Homografia
+Każdy dział pomija to, co już policzone (`NADPISZ = False`), a długie etapy zapisują się w kawałkach:
+detekcja co 60 s filmu, McByte co `KAWALEK_MIN` minut. Rozłączyło → *Run all* jeszcze raz.
+
+Wagi (cache na Dysku, za pierwszym razem pobierane same):
+`MyDrive/stal/weights/pnlcalib/SV_kp`, `SV_lines` (release PnLCalib v1.0.0) i
+`MyDrive/stal/weights/yolox_x_sportsmot_best_ckpt.pth.tar` (Deep-EIoU, gdown).
+
+Orientacyjnie na T4, 1 minuta filmu 1080p/30 fps: kalibracja ~8 min, detekcja ~5 min, McByte z maskami ~19 min
+(bez masek ~2 min), film ~1 min. Cały 10-minutowy film z maskami ~4 h na T4 — najpierw test na 1 minucie.
+
+## Numer klatki — jedna konwencja wszędzie
+
+**Numer klatki filmu liczony od 0**, w każdym dziale:
+- `calib.npz` ma `start_frame`: wiersz *i* = klatka `start_frame + i`. `stal.wspolne.homografia.Homografia`
+  przyjmuje numer klatki filmu i sama odejmuje przesunięcie (kalibracja z fragmentu pasuje do torów z całego filmu).
+- `tory.txt`: `frame,id,x,y,w,h,score,-1,-1,-1`, `frame` = klatka filmu od 0 (**nie** od 1 jak w MOTChallenge
+  i nie od początku fragmentu). Opis w `tory_info.json`.
+- Wszystkie działy czytają film przez `stal.wspolne.wideo.Wideo.klatki()` (przewijanie `grab()` od początku),
+  więc klatka *n* jest tą samą klatką w kalibracji, MOT i filmie.
+
+## Kalibracja (`stal.kalibracja`)
+
+`kalibruj.py` to `run_calib.py` z notatnika `kalibracja_pnlcalib_vs_nbjw` (na stal10minut: kamera x=-0.5, y=55.3 m,
+29 m nad murawą; skoki punktu na murawie po stabilizacji 0.02 / 0.18 m mediana / p95), plus fragment filmu
+(`--start_s`, `--dl_s`) i `start_frame` w `calib.npz`. Liczy się w osobnym procesie (kod PnLCalib importuje się po
+`chdir` jako `model`/`utils`), `uruchom()` przepisuje jego wyjście na żywo. NBJW wypadło z v2: te same wagi punktów,
+gorsze surowe wyniki (p95 skoku 9.5 m vs 3.9 m), po stabilizacji identycznie.
+
+## Zawodnicy (`stal.mot`)
+
+- `detektor.py`: YOLOX-X SportsMOT (kod z klonu Deep-EIoU), partie po `DET_PARTIA` klatek, cache `mot/detekcje/d_*.npz`
+  co 60 s; zmiana progów/modelu = cache do kosza.
+- `mcbyte.py`: McByte (`trackers` 2.7.1, klatka w **RGB**), warianty `maski_isolated` (domyślny, wygrał test na
+  1 min: 70 ID vs 71), `maski`, `bez_masek`. Kawałki po `KAWALEK_MIN` min z 2 s zakładki: świeży tracker
+  rozgrzewa się na zakładce, a jego ID są dopasowane do poprzedniego kawałka po IoU ramek (algorytm węgierski,
+  średnie IoU ≥ 0.5 w ≥ 30% klatek zakładki). `tory_info.json` mówi, ile ID przeszło przez każdą granicę.
+- `diagnoza.py`, `scalanie.py`: bez zmian — metryki bez ground truth i sklejanie przerwanych torów po murawie
+  (działają na każdym `tory.txt`).
+
+Deep-EIoU (Python 3.7, `mot37/`) zostaje na `main`; v2 używa tylko kodu YOLOX z jego repo.
+
+## Film (`stal.film.sklej.renderuj`)
+
+Cyjan = linie boiska z homografii, ramki i ID w kolorze ID (stały przez cały film), minimapa w prawym górnym rogu
+(pole widzenia kamery, zawodnicy ze śladem 1 s, opcjonalnie piłka z `tor_pilki.csv`). Zapis prosto do ffmpeg
+(libx264), bez pośredniego mp4v. Obok `pozycje.csv`: `frame,id,x_m,y_m,na_boisku` (stopy na murawie) —
+wejście do posiadania piłki i zdarzeń.
+
+## Testy (bez GPU)
+
+```bash
+pip install -e ".[dev]"
+python tests/test_v2.py      # kalibracja ze start_frame, McByte w kawałkach + sklejanie ID, wznowienie, film
+python tests/test_pilka.py
 ```
+`test_v2`: syntetyczny film z geometrią kamery jak z kalibracji (29 m, panorama), 6 zawodników, prawdziwy McByte
+(bez masek, CPU) w 4 kawałkach — każdy zawodnik ma jedno ID przez cały film, pozycje na murawie z filmu
+w medianie 5 cm od prawdy.
 
-## `.engine` — raz na kartę, potem z Dysku
+## Piłka (`stal.pilka`, `notebooks/pilka.ipynb`)
+
+`ball.pt` → `MyDrive/stal/ball_model/ball.pt`, `calib.npz` z działu kalibracja. Notebook bierze gałąź `v2`.
+
+### `.engine` — raz na kartę, potem z Dysku
 
 `MyDrive/stal/ball_model/engines/ball_<sha wag>_<GPU>_<sm>_trt<wersja>_s832x1440_b4_fp16.engine` (+ `.json`).
 
@@ -37,7 +99,7 @@ film 1920x1080 -> wejście 832x1440). Tryb `kafelki` (pełna rozdzielczość, 64
   Notatnik wymusza `TRT_WERSJA = '10.16.1.11'`.
 - `.json` przy engine: GPU, wersje, czas budowy, wynik kontroli „engine vs .pt” (komórka 4).
 
-## Co homografia daje piłce (`stal/pilka/tor.py`)
+### Co homografia daje piłce (`stal/pilka/tor.py`)
 
 | krok | z homografią | bez |
 |---|---|---|
@@ -49,7 +111,7 @@ film 1920x1080 -> wejście 832x1440). Tryb `kafelki` (pełna rozdzielczość, 64
 Ograniczenie: `x_m, y_m` to rzut na murawę — piłka w powietrzu rzutuje się dalej od kamery niż jest.
 Dlatego „poza boiskiem” to tylko kara, a bramki prędkości są luźne (45 m/s).
 
-## Testy (bez GPU)
+### Testy piłki (bez GPU)
 
 ```bash
 pip install -e ".[dev]"
@@ -60,45 +122,16 @@ okluzja 8 klatek, nieruchoma fałszywka jaśniejsza od piłki, „koszulka”, l
 Sprawdza: wznowienie detekcji (identyczny wynik), tor (błąd < 4 px w 100% widocznych klatek),
 interpolację w okluzji, czarną listę, pozycję na murawie (mediana 0.06 m) i render.
 
-## Struktura
+### Pliki działu piłka
 
 ```
 src/stal/pilka/
   wersje.py      przypinanie wersji TensorRT/Ultralytics na Dysku
   silnik.py      .pt -> .engine (cache), kafelki/letterbox na GPU, stała partia TRT, kontrola engine vs pt
   detekcja.py    przebieg po filmie w kawałkach 60 s ze wznawianiem, pomiar czasu etapów
-  homografia.py  calib.npz: obraz <-> murawa, oczekiwana średnica piłki, kompensacja ruchu kamery
+  homografia.py  (przeniesione do stal.wspolne.homografia, tu zostaje dla zgodności)
   tor.py         kandydaci -> tracklety -> czarna lista -> wybór ścieżki -> interpolacja
   render.py      wideo kontrolne z minimapą
 notebooks/pilka.ipynb
 tests/test_pilka.py
 ```
-
-## MOT zawodników — Deep-EIoU + homografia (`notebooks/mot.ipynb`)
-
-Ten sam zestaw co `stal-final.ipynb`: Python 3.7, torch 1.13 cu116, YOLOX-X (SportsMOT), OSNet ReID,
-poprawka pustych wycinków. Link: https://colab.research.google.com/github/aquaqamelob/stal/blob/main/notebooks/mot.ipynb
-
-**Instalacja**: Twoje komendy z `stal-final.ipynb` (`mot37/instaluj_py37.sh`), bez cache: każda sesja od zera.
-Jedyny dodatek: numpy 1.21.6 dla Pythona 3.7 obok systemowego numpy Debiana (nowy Colab).
-
-**Co robi homografia** (`mot37/stal_boisko.py`, bez zmian w plikach Deep-EIoU):
-
-Deep-EIoU łączy tory po *ostatniej widzianej ramce* powiększonej o 70–80%. ReID wolno mu użyć tylko wtedy,
-gdy ramki się nakładają. Kompensacji ruchu kamery nie ma (`multi_gmc` istnieje, ale nie jest wołane).
-Zgubiony zawodnik zostaje więc w miejscu *obrazu*, gdzie zniknął, a kamera w tym czasie się przesuwa.
-
-| flaga | co robi | symulacja z prawdziwym kodem Deep-EIoU (8 scen po 60 s) |
-|---|---|---|
-| `--cmc` | ramki wszystkich torów co klatkę przez G = H_t · H_{t-1}⁻¹ (przyklejone do murawy) | przejęcia cudzego ID −35% średnio (nie w każdej scenie), nowe ID +9% |
-| `--poza_boiskiem` | detekcje ze stopami poza boiskiem + 3 m (ławka, trybuny) nie wchodzą do trackera | nie do oceny w symulacji |
-| `--bramka` | para tor-detekcja odrzucona, gdy na murawie dalej niż 1.5 m + 9 m/s·dt | bez wpływu |
-| sklejanie (`stal.mot.scalanie`) | po trackerze: koniec toru A + początek B blisko na murawie, podobny wygląd ReID, jednoznacznie | trafność sklejeń 93–100%, zawsze mniej zamian |
-
-**Diagnoza bez ręcznych etykiet** (`stal.mot.diagnoza`): `teleporty` (ID skacze >12 m/s po murawie, czyli
-przejęcie cudzego ID) i `id_wszystkich` (rozbite tory). W symulacji teleporty spadały razem z prawdziwymi
-przejęciami. Porównuj A i B na tym samym fragmencie.
-
-Testy: `DEEP_EIOU=/ścieżka/Deep-EIoU/Deep-EIoU python tests/test_mot.py` (symulacja) i `tests/test_runner.py`
-(cała pętla `stal_track.py` z podstawionym detektorem).
-

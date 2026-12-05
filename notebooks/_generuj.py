@@ -1,0 +1,175 @@
+"""Generuje notebooks/stal_v2.ipynb (komorki jako zwykly Python ponizej — latwiej przegladac zmiany w gicie).
+
+    python notebooks/_generuj.py
+"""
+
+import json
+from pathlib import Path
+
+MD, KOD = "markdown", "code"
+
+KOMORKI = [
+    (MD, """# Stal v2: kalibracja (PnLCalib) → zawodnicy (McByte, maski + isolated) → film z minimapą
+
+**Runtime → Change runtime type → GPU** (A100/L4 najlepiej; T4 działa wolniej). Potem *Runtime → Run all*.
+
+| dział | co robi | wynik (`MyDrive/stal/wyniki/<film>/…`) |
+|---|---|---|
+| `kalibracja/` | PnLCalib + stabilizacja PTZ (kamera stoi, obraca się i zoomuje) | `calib.npz` (homografia na klatkę), `summary.txt`, `parametry.png` |
+| `mot/` | YOLOX-X SportsMOT (detekcja raz, cache) + McByte z maskami SAM/Cutie + isolated | `tory.txt` (MOT, **klatka filmu od 0**), `tory_info.json` |
+| `film/` | linie boiska z homografii + ramki i ID z McByte + minimapa w prawym górnym rogu | `film.mp4`, `pozycje.csv` (zawodnicy na murawie w metrach) |
+
+Każdy dział zapisuje do swojego folderu i **pomija to, co już policzone** — po rozłączeniu Colaba uruchom wszystko jeszcze raz,
+policzy tylko brakujące kawałki (detekcja co 60 s, McByte co `KAWALEK_MIN` min).
+
+Orientacyjnie na **T4, 1 minuta filmu (30 fps)**: kalibracja ~8 min, detekcja ~5 min, McByte z maskami ~19 min, film ~1 min.
+Cały 10-minutowy film z maskami to ~4 h na T4 — najpierw test na 1 minucie (`DL_S = 60`)."""),
+
+    (KOD, """#@title 1. Ustawienia
+FILM    = '/content/drive/MyDrive/stal/0/stal10minut.mp4'
+START_S = 0        # od której sekundy filmu
+DL_S    = 60       # ile sekund (0 = do końca filmu). Najpierw test na 1 minucie.
+WYNIKI  = '/content/drive/MyDrive/stal/wyniki'      # tu powstanie <film>[_od..s_..s]/{kalibracja,mot,film}
+WAGI    = '/content/drive/MyDrive/stal/weights'     # cache wag: pnlcalib/SV_kp, SV_lines, yolox_x_sportsmot_best_ckpt.pth.tar
+
+ROBIC = dict(kalibracja=True, mot=True, film=True)   # wyłącz dział, który już masz / którego nie potrzebujesz
+
+# kalibracja (ustawienia, które wygrały w kalibracja_pnlcalib_vs_nbjw)
+KAL_VOTE_EVERY = 5      # wolna kalibracja CPU co 5. klatkę, reszta z modelu PTZ
+KAL_STRIDE     = 1      # 2 = sieć na co 2. klatce (2x szybciej, interpolacja PTZ pomiędzy)
+KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone surowe / cyjan stabilizowane)
+
+# MOT
+MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test) | 'maski' | 'bez_masek' (10x szybszy)
+KAWALEK_MIN    = 2                  # McByte liczony i zapisywany co tyle minut filmu (wznawianie)
+DET_PARTIA     = 4                  # ile klatek naraz w YOLOX (A100: 8-16)
+
+# film
+PILKA_CSV = None    # opcjonalnie tor piłki (frame, cx, cy, x_m, y_m), np. '<wyniki>/pilka/tor_pilki.csv'
+
+NADPISZ = False     # True = licz dział od nowa, mimo że wynik już jest
+
+REPO, GALAZ = 'aquaqamelob/stal', 'v2'"""),
+
+    (KOD, """#@title 2. Dysk, GPU, kod `stal` z GitHuba, pakiety
+from google.colab import drive
+drive.mount('/content/drive')
+import os, sys, subprocess, importlib
+print(subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader'],
+                     capture_output=True, text=True).stdout)
+assert os.path.exists(FILM), f'Brak filmu: {FILM}'
+
+try:                                   # prywatne repo: Colab -> klucz (Secrets) -> GITHUB_TOKEN
+    from google.colab import userdata
+    tok = userdata.get('GITHUB_TOKEN')
+    url = f'git+https://x-access-token:{tok}@github.com/{REPO}.git@{GALAZ}'
+except Exception:
+    tok, url = None, f'git+https://github.com/{REPO}.git@{GALAZ}'
+r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--force-reinstall', '--no-deps', f'stal @ {url}'],
+                   capture_output=True, text=True)
+if r.returncode:
+    print(r.stderr.replace(tok or '@@', '***')[-1500:])
+    raise SystemExit('pip install z GitHuba nie wyszedł — sprawdź sekret GITHUB_TOKEN i dostęp do repo')
+if ROBIC['mot']:
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'trackers[mask]>=2.7.1', 'thop', 'loguru', 'gdown'],
+                   check=True)
+for m in [m for m in sys.modules if m == 'stal' or m.startswith('stal.')]:
+    del sys.modules[m]                 # świeży kod po aktualizacji gałęzi
+importlib.invalidate_caches()
+
+from stal.wspolne.wideo import Wideo, kopia_lokalna
+from stal.wspolne.foldery import Foldery
+SRC = kopia_lokalna(FILM)              # odczyt z Dysku jest kilka razy wolniejszy
+wid = Wideo(SRC)
+F0, F1 = wid.zakres(START_S, DL_S)
+FOL = Foldery.dla(WYNIKI, FILM, START_S, DL_S)
+CALIB = FOL.kalibracja / 'calib.npz'
+TORY = FOL.mot / 'tory.txt'
+print(wid, f'| fragment: klatki {F0}..{F1 - 1} ({(F1 - F0) / wid.fps:.0f} s)')
+print('wyniki:', FOL.korzen)"""),
+
+    (MD, "## Dział 1: kalibracja kamery (PnLCalib)"),
+
+    (KOD, """#@title 3. Kalibracja → calib.npz
+from IPython.display import Image, display
+if ROBIC['kalibracja'] and (NADPISZ or not CALIB.exists()):
+    from stal.kalibracja.pnlcalib import przygotuj
+    from stal.kalibracja.kalibruj import uruchom
+    repo, w_kp, w_l = przygotuj('/content/PnLCalib', f'{WAGI}/pnlcalib')
+    uruchom(SRC, FOL.kalibracja, repo, w_kp, w_l, start_s=START_S, dl_s=DL_S, fp16=True, pnl_refine=True,
+            vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO)
+else:
+    print('kalibracja: biorę gotową' if CALIB.exists() else 'kalibracja: wyłączona i brak calib.npz (film bez linii i minimapy)')
+if (FOL.kalibracja / 'summary.txt').exists():
+    print((FOL.kalibracja / 'summary.txt').read_text())
+if (FOL.kalibracja / 'parametry.png').exists():
+    display(Image(str(FOL.kalibracja / 'parametry.png'), width=900))"""),
+
+    (MD, "## Dział 2: zawodnicy (YOLOX-X SportsMOT + McByte)"),
+
+    (KOD, """#@title 4. Detekcja (raz, cache co 60 s) + McByte w kawałkach → tory.txt
+import gc, json, torch
+if ROBIC['mot'] and (NADPISZ or not TORY.exists()):
+    from stal.mot.detektor import przygotuj as przygotuj_det, SportsYOLOX, wykryj
+    from stal.mot.mcbyte import sledz
+    deep, ckpt = przygotuj_det('/content/Deep-EIoU', f'{WAGI}/yolox_x_sportsmot_best_ckpt.pth.tar')
+    detektor = SportsYOLOX(deep, ckpt, device='cuda', fp16=True)
+    det = wykryj(SRC, FOL.mot, detektor, F0, F1, kawalek_s=60, partia=DET_PARTIA)
+    del detektor; gc.collect(); torch.cuda.empty_cache()           # GPU dla SAM/Cutie
+    if NADPISZ:
+        for p in (FOL.mot / 'kawalki').glob(f'k_{MCBYTE_WARIANT}_*.txt'):
+            p.unlink()
+    sledz(SRC, det, F0, F1, FOL.mot, wariant=MCBYTE_WARIANT, kawalek_s=60 * KAWALEK_MIN, zakladka_s=2.0,
+          device='cuda')
+else:
+    print('MOT: biorę gotowe tory' if TORY.exists() else 'MOT: wyłączony i brak tory.txt (film bez ramek)')
+
+if TORY.exists():
+    from stal.mot.mcbyte import wczytaj_mot, metryki
+    info = json.loads((FOL.mot / 'tory_info.json').read_text())
+    print('wariant:', info['wariant'], '| kawałki:', [(k['od'], k['do'], k['przejete_z_poprzedniego']) for k in info['kawalki']])
+    print('metryki zastępcze:', metryki(wczytaj_mot(TORY), wid.fps))
+    if CALIB.exists():
+        from stal.mot.diagnoza import diagnoza
+        from stal.wspolne.homografia import Homografia
+        print('z homografią:', diagnoza(str(TORY), wid.fps, Homografia.dla_filmu(CALIB, wid.W, wid.H)))"""),
+
+    (MD, "## Dział 3: film (homografia + McByte + minimapa)"),
+
+    (KOD, """#@title 5. Film: linie boiska + ramki z ID + minimapa w prawym górnym rogu
+from stal.film.sklej import renderuj
+OUT = FOL.film / 'film.mp4'
+if ROBIC['film'] and (NADPISZ or not OUT.exists()):
+    renderuj(SRC, CALIB if CALIB.exists() else None, TORY if TORY.exists() else None, OUT,
+             start_s=START_S, dl_s=DL_S, pilka=PILKA_CSV)
+print('Film:', OUT)"""),
+
+    (KOD, """#@title 6. Podgląd: klatka ze środka filmu (pełny film pobierz z Dysku)
+import cv2
+from IPython.display import Image, display
+cap = cv2.VideoCapture(str(OUT)); n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+cap.set(cv2.CAP_PROP_POS_FRAMES, n // 2); ok, fr = cap.read(); cap.release()
+if ok:
+    cv2.imwrite('/content/podglad.jpg', fr); display(Image('/content/podglad.jpg', width=1100))"""),
+]
+
+
+def zbuduj():
+    nb = dict(nbformat=4, nbformat_minor=0,
+              metadata=dict(accelerator="GPU", colab=dict(provenance=[], gpuType="T4"),
+                            kernelspec=dict(name="python3", display_name="Python 3"),
+                            language_info=dict(name="python")),
+              cells=[])
+    for typ, src in KOMORKI:
+        linie = src.splitlines(keepends=True)
+        c = dict(cell_type=typ, metadata={}, source=linie)
+        if typ == KOD:
+            c.update(execution_count=None, outputs=[])
+        nb["cells"].append(c)
+    p = Path(__file__).with_name("stal_v2.ipynb")
+    p.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n")
+    return p
+
+
+if __name__ == "__main__":
+    print(zbuduj())

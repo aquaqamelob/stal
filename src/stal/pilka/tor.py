@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 
-from .homografia import na_boisku
+from ..wspolne.homografia import na_boisku
 
 
 @dataclass

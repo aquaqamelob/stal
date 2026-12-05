@@ -4,15 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stal"
-version = "0.1.0"
-description = "Stal Rzeszów: analiza meczu — piłka (YOLO + homografia), docelowo MOT i interpretacja"
+version = "0.2.0"
+description = "Stal Rzeszów: analiza meczu — kalibracja (PnLCalib), zawodnicy (McByte), piłka (YOLO), film z minimapą"
 requires-python = ">=3.10"
 # torch/torchvision/opencv sa w Colabie; TensorRT i Ultralytics instaluje stal.pilka.wersje.przypnij()
 # w wersjach przypietych na Dysku (zeby pliki .engine z Dysku pasowaly), dlatego nie ma ich tutaj.
 dependencies = ["numpy", "pandas", "scipy", "opencv-python", "tqdm", "torch", "torchvision"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ultralytics"]
+# McByte: SAM + Cutie przychodza z trackers[mask]; YOLOX bierze kod z klonu Deep-EIoU (stal.mot.detektor.przygotuj)
+mot = ["trackers[mask]>=2.7.1", "supervision", "thop", "loguru", "gdown"]
+kalibracja = ["pyyaml", "matplotlib", "shapely"]
+dev = ["pytest", "ultralytics", "trackers>=2.7.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

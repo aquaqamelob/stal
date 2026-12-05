@@ -18,7 +18,7 @@ z roznych filmow. Teleporty moga tez pochodzic z bledu kalibracji w danej klatce
 import numpy as np
 import pandas as pd
 
-from ..pilka.homografia import na_boisku
+from ..wspolne.homografia import na_boisku
 from .scalanie import ParamScalania, pary
 from .tory import na_murawe, wczytaj
 
