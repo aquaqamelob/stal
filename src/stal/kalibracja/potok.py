@@ -9,7 +9,7 @@ Jest: trzy watki w potoku
     czytnik (CPU)   dekodowanie + BGR->RGB, partie po --partia klatek
     siec (GPU)      partia naraz przez oba modele, punkty z map ciepla na GPU, jeden transfer na CPU na partie
     kalibracja (CPU) dla kazdej klatki: complete_keypoints, FramebyFrameCalib, heuristic_voting co --vote_every
-                    — w puli procesow (--procesy_cpu, domyslnie rdzenie - 2, maks. 8)
+                    — w puli procesow (--procesy_cpu, domyslnie rdzenie - 2, maks. 4)
 Te same operacje i progi co w notatniku. Jedyna roznica numeryczna: siec w partii zamiast pojedynczo (cuDNN moze
 wybrac inny algorytm splotu w fp16) — porownaj z kalibracja liczona partia 1 przez porownaj_kalibracje().
 
@@ -201,7 +201,9 @@ def etap1(a, wid, F0, F1, dev, zaladuj, resize, Calib, out, fn):
     do_liczenia = sum(len(range(s, e, a.stride)) for s, e in granice if (s, e) not in gotowe)
     pasek = tqdm(total=do_liczenia, desc="1/3 detekcja+kalibracja", unit="kl", mininterval=2) if do_liczenia else None
     recs, pula = [], None
-    n_proc = a.procesy_cpu or max(1, min((os.cpu_count() or 2) - 2, 8))
+    # maks. 4: na pelnej polowie (A100, 12 rdzeni) 8 procesow bylo zajetych w 3-15% czasu, a kazdy trzyma torch +
+    # PnLCalib w pamieci; 4 nadazaja z zapasem (siec daje ~20 kl/s, procesy liczyly co 5. klatke)
+    n_proc = a.procesy_cpu or max(1, min((os.cpu_count() or 2) - 2, 4))
     for s, e in granice:
         p = kat / f"e1_{s:07d}_{e:07d}.pkl"
         if (s, e) in gotowe:

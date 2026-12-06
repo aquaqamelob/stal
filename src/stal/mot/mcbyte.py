@@ -252,6 +252,11 @@ def sklej(kawalki):
     return W[np.lexsort((W[:, 1], W[:, 0]))], stat
 
 
+def _wersja():
+    from .. import wersja
+    return wersja()
+
+
 def zapisz_mot(sciezka, W):
     tmp = str(sciezka) + ".tmp"
     with open(tmp, "w") as f:
@@ -354,7 +359,8 @@ def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, z
     info = dict(format="frame,id,x,y,w,h,score,-1,-1,-1", klatki="numer klatki FILMU od 0", film=Path(film).name,
                 fps=wid.fps, od_klatki=int(f0), do_klatki=int(f1), wariant=wariant, nazwa=nazwa, kawalek_s=kawalek_s,
                 zakladka_s=zakladka_s, cutie=cutie or {}, kawalki=stat, klatek_bez_masek_oom=int(oom),
-                unikalne_id=int(len(np.unique(W[:, 1]))) if len(W) else 0, wierszy=int(len(W)))
+                unikalne_id=int(len(np.unique(W[:, 1]))) if len(W) else 0, wierszy=int(len(W)),
+                wersja=_wersja())
     (out_dir / "tory_info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
     print(f"[McByte] tory: {info['unikalne_id']} ID, {len(W)} wierszy -> {tory} (kopia {kopia.name})")
     if oom:

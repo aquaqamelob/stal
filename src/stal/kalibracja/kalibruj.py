@@ -10,7 +10,8 @@ x=-0.5, y=55.3, wysokosc 29 m; skoki punktu na murawie 0.02 / 0.18 m po stabiliz
 Przebiegi:
   1/3 detekcja punktow (GPU, partie po --partia) + kalibracja per klatka (CPU, oryginalny heuristic_voting co
       --vote_every) — potok w watkach (stal.kalibracja.potok), kawalki co 60 s na dysk (wznawianie)
-  2/3 jedna pozycja kamery + dopasowanie tylko obrotu i zoomu w kazdej klatce
+  2/3 pozycja kamery (jedna albo wolnozmienna w oknach, --pozycja) + dopasowanie tylko obrotu i zoomu w kazdej
+      klatce — stal.kalibracja.ptz (bez sieci, test: tests/test_kalibracja_ptz.py)
   3/3 odrzucenie skokow + wygladzanie w czasie (+ render, jesli --wideo)
 
 Uruchamiane jako osobny proces (`python -m stal.kalibracja.kalibruj ...` albo uruchom() z notatnika),
@@ -43,8 +44,13 @@ def argumenty(argv=None):
     p.add_argument("--fp16", action="store_true")
     p.add_argument("--partia", type=int, default=8, help="ile klatek naraz przez siec (GPU); 1 = jak w notatniku")
     p.add_argument("--kawalek_s", type=float, default=60.0, help="etap 1 zapisywany co tyle sekund filmu (wznawianie)")
-    p.add_argument("--procesy_cpu", type=int, default=0, help="procesy kalibracji CPU (0 = rdzenie - 2, maks. 8)")
+    p.add_argument("--procesy_cpu", type=int, default=0, help="procesy kalibracji CPU (0 = rdzenie - 2, maks. 4)")
     p.add_argument("--mode", choices=["ptz", "smooth"], default="ptz")
+    p.add_argument("--pozycja", choices=["auto", "stala", "okna"], default="auto",
+                   help="ptz: jedna pozycja kamery (stala), wolnozmienna w oknach (okna, dron), auto = okna gdy dryf "
+                        "> --prog_dryfu_m")
+    p.add_argument("--okno_s", type=float, default=60.0, help="okno pozycji kamery [s]")
+    p.add_argument("--prog_dryfu_m", type=float, default=0.5, help="auto: okna, gdy pozycja odchodzi o wiecej [m]")
     p.add_argument("--smooth_sigma", type=float, default=4.0, help="wygladzanie w klatkach (0 = brak)")
     p.add_argument("--outlier_deg", type=float, default=1.5)
     p.add_argument("--max_err", type=float, default=None, help="max blad reprojekcji [px], domyslnie 1%% szerokosci")
@@ -57,10 +63,6 @@ def main(argv=None):
     a = argumenty(argv)
     import numpy as np
     import cv2
-    from scipy.optimize import least_squares
-    from scipy.sparse import lil_matrix
-    from scipy.spatial.transform import Rotation as Rot
-    from scipy.ndimage import median_filter, gaussian_filter1d
     from tqdm import tqdm
 
     from stal.wspolne.wideo import Wideo, Zapis
@@ -113,123 +115,23 @@ def main(argv=None):
                       complete=complete_keypoints, to_dict=coords_to_dict))
     NF = F1 - F0
 
-    # ---------------- geometria ----------------
-    def proj(R, f, C, X, pp, fy=None):
-        Xc = (X - C) @ R.T
-        z = np.maximum(Xc[:, 2], 1e-3)
-        return np.stack([f * Xc[:, 0] / z + pp[0], (fy or f) * Xc[:, 1] / z + pp[1]], 1), Xc[:, 2]
-
-    def P_mat(R, f, C, pp, fy=None):
-        K = np.array([[f, 0, pp[0]], [0, fy or f, pp[1]], [0, 0, 1.]])
-        return K @ R @ np.hstack([np.eye(3), -C.reshape(3, 1)])
-
-    def fit_frame(corr, R0, f0, C, pts=None):
-        X, uv0 = corr[:, 2:], corr[:, :2]
-
-        def res(d):
-            R = Rot.from_rotvec(d[:3]).as_matrix() @ R0
-            return (proj(R, np.exp(d[3]), C, X, PP)[0] - uv0).ravel()
-
-        try:
-            s = least_squares(res, [0., 0., 0., np.log(f0)], loss="huber", f_scale=FS, max_nfev=100)
-        except Exception:
-            return None
-        e = np.hypot(*res(s.x).reshape(-1, 2).T)
-        keep = e < 3 * MAX_ERR
-        if pts is None and 4 <= keep.sum() < len(e):
-            return fit_frame(corr[keep], Rot.from_rotvec(s.x[:3]).as_matrix() @ R0, float(np.exp(s.x[3])), C, pts=1)
-        return Rot.from_rotvec(s.x[:3]).as_matrix() @ R0, float(np.exp(s.x[3])), float(np.median(e))
-
-    valid_raw = [r for r in recs if r["raw"] is not None and r["raw"]["err"] <= MAX_ERR and len(r["corr"]) >= 6]
-    print(f'Surowa kalibracja OK: {len(valid_raw)}/{sum(r["raw"] is not None for r in recs)} prob '
-          f"(prog bledu {MAX_ERR:.1f} px)")
-    mode = a.mode
-    if mode == "ptz" and len(valid_raw) < 5:
-        print("Za malo dobrych klatek do estymacji pozycji kamery -> tryb smooth")
-        mode = "smooth"
-
-    # ---------------- 2/3: pozycja kamery + dopasowanie per klatka ----------------
-    fits = [None] * len(recs)
-    C_fix = None
-    if mode == "ptz":
-        C0 = np.median([r["raw"]["C"] for r in valid_raw], axis=0)
-        sel = [valid_raw[j] for j in
-               np.unique(np.linspace(0, len(valid_raw) - 1, min(40, len(valid_raw))).astype(int))]
-        nres = [2 * len(r["corr"]) for r in sel]
-
-        def jres(q):
-            C, o = q[:3], []
-            for j, r in enumerate(sel):
-                d = q[3 + 4 * j: 7 + 4 * j]
-                R = Rot.from_rotvec(d[:3]).as_matrix() @ r["raw"]["R"]
-                o.append((proj(R, np.exp(d[3]), C, r["corr"][:, 2:], PP)[0] - r["corr"][:, :2]).ravel())
-            return np.concatenate(o)
-
-        q0 = np.concatenate([C0] + [[0., 0., 0., np.log(r["raw"]["f"])] for r in sel])
-        sp = lil_matrix((sum(nres), len(q0)), dtype=int)
-        row = 0
-        for j, n in enumerate(nres):
-            sp[row:row + n, :3] = 1
-            sp[row:row + n, 3 + 4 * j: 7 + 4 * j] = 1
-            row += n
-        e0 = np.median(np.abs(jres(q0)))
-        try:
-            jr = least_squares(jres, q0, loss="huber", f_scale=FS, jac_sparsity=sp, max_nfev=200)
-            e1 = np.median(np.abs(jres(jr.x)))
-            C_fix = jr.x[:3] if e1 <= e0 * 1.05 else C0
-        except Exception as ex:
-            print("Wspolna optymalizacja nie wyszla:", ex)
-            C_fix = C0
-        print(f"Pozycja kamery [m, srodek boiska = 0,0]: x={C_fix[0]:.1f} y={C_fix[1]:.1f} "
-              f"wysokosc={-C_fix[2]:.1f}  (stal10minut: ok. x=-0.5 y=55.3 wysokosc=29.0)")
-
-        prev, prev_k = None, -99
-        for k, r in enumerate(tqdm(recs, desc="2/3 dopasowanie PTZ", unit="kl", mininterval=2)):
-            if len(r["corr"]) < 4:
-                continue
-            inits = []
-            if prev is not None and k - prev_k <= 5:
-                inits.append(prev)
-            if r["raw"] is not None:
-                inits.append((r["raw"]["R"], r["raw"]["f"]))
-            best = None
-            for R0, f0 in inits:
-                s = fit_frame(r["corr"], R0, f0, C_fix)
-                if s and (best is None or s[2] < best[2]):
-                    best = s
-            if best and best[2] <= MAX_ERR:
-                fits[k] = (best[0], best[1], C_fix)
-                prev, prev_k = (best[0], best[1]), k
-    else:
-        for k, r in enumerate(recs):
-            if r["raw"] is not None and r["raw"]["err"] <= MAX_ERR:
-                fits[k] = (r["raw"]["R"], r["raw"]["f"], r["raw"]["C"])
-
-    # ---------------- 3/3: wygladzanie ----------------
-    ks = [k for k, f_ in enumerate(fits) if f_ is not None]
-    if not ks:
+    # ---------------- 2/3 i 3/3: stal.kalibracja.ptz (testowalne bez sieci) ----------------
+    from stal.kalibracja.ptz import P_mat, dobra_f, etap2, etap3, proj
+    e2 = etap2(recs, a.mode, PP, FS, MAX_ERR, fps, NF, pozycja=a.pozycja, okno_s=a.okno_s,
+               prog_dryfu_m=a.prog_dryfu_m,
+               postep=lambda x: tqdm(x, desc="2/3 dopasowanie PTZ", unit="kl", mininterval=2))
+    mode, C_fix = e2["mode"], e2["C_fix"]
+    if e2["okna"]:
+        import csv
+        with open(os.path.join(out, "pozycja_okna.csv"), "w", newline="") as fh:
+            kol = list(dict.fromkeys(k for w in e2["okna"] for k in w))
+            wr = csv.DictWriter(fh, fieldnames=kol)
+            wr.writeheader()
+            wr.writerows(e2["okna"])
+    final_cam, covered = etap3(recs, e2, NF, fps, smooth_sigma=a.smooth_sigma, outlier_deg=a.outlier_deg,
+                               max_gap_s=a.max_gap_s)
+    if final_cam is None:
         sys.exit("Brak jakiejkolwiek poprawnej kalibracji. Sprawdz progi (--kp_threshold) albo czy w kadrze widac linie.")
-    R_ref = fits[ks[0]][0]
-    tv = np.array([recs[k]["i"] for k in ks], float)
-    Sv = np.array([np.r_[Rot.from_matrix(fits[k][0] @ R_ref.T).as_rotvec(), np.log(fits[k][1]),
-                         fits[k][2] if mode == "smooth" else []] for k in ks])
-    if len(tv) >= 9:
-        med = median_filter(Sv, size=(9, 1), mode="nearest")
-        good = (np.degrees(np.linalg.norm(Sv[:, :3] - med[:, :3], axis=1)) < a.outlier_deg) & \
-               (np.abs(Sv[:, 3] - med[:, 3]) < 0.05)
-        print(f"Odrzucone skoki (outliery): {(~good).sum()} z {len(good)}")
-        tv, Sv = tv[good], Sv[good]
-    Tall = np.arange(NF, dtype=float)
-    S = np.stack([np.interp(Tall, tv, Sv[:, j]) for j in range(Sv.shape[1])], 1)
-    if a.smooth_sigma > 0:
-        S = gaussian_filter1d(S, a.smooth_sigma, axis=0, mode="nearest")
-    idx = np.clip(np.searchsorted(tv, Tall), 0, len(tv) - 1)
-    dist = np.minimum(np.abs(Tall - tv[idx]), np.abs(Tall - tv[np.clip(idx - 1, 0, len(tv) - 1)]))
-    covered = dist <= a.max_gap_s * fps
-
-    def final_cam(t):
-        s = S[t]
-        return Rot.from_rotvec(s[:3]).as_matrix() @ R_ref, float(np.exp(s[3])), (C_fix if mode == "ptz" else s[4:7])
 
     Hs = np.full((NF, 3, 3), np.nan)
     rows = []
@@ -260,14 +162,18 @@ def main(argv=None):
         return (np.median(d), np.percentile(d, 95)) if d else (np.nan, np.nan)
 
     raw_s = [(r["i"], P_mat(r["raw"]["R"], r["raw"]["f"], r["raw"]["C"], r["raw"]["pp"], r["raw"]["fy"])[:, [0, 1, 3]])
-             for r in recs if r["raw"] is not None and r["raw"]["err"] <= MAX_ERR]
+             for r in recs if r["raw"] is not None and r["raw"]["err"] <= MAX_ERR and dobra_f(r["raw"]["f"])]
     pairs_raw = [(raw_s[j][1], raw_s[j + 1][1]) for j in range(len(raw_s) - 1)]
     pairs_fin = [(Hs[raw_s[j][0]], Hs[raw_s[j + 1][0]]) for j in range(len(raw_s) - 1)
                  if covered[raw_s[j][0]] and covered[raw_s[j + 1][0]]]
     jr_, jf_ = jitter(pairs_raw), jitter(pairs_fin)
+    from stal import wersja
     summary = (f"PnLCalib mode={mode} klatki {F0}..{F1 - 1}\n"
+               f"kod: {wersja()}\n"
                + (f"Pozycja kamery [m]: x={C_fix[0]:.2f} y={C_fix[1]:.2f} wysokosc={-C_fix[2]:.2f}\n"
                   if C_fix is not None else "")
+               + (f"Pozycja w oknach: {e2['pozycja']}, najdalej {e2['dryf_m']:.2f} m od wspolnej "
+                  f"(pozycja_okna.csv)\n" if e2["dryf_m"] is not None else "")
                + f'Pokrycie: surowe {len(raw_s)}/{sum(r["raw"] is not None for r in recs)} prob, '
                f"stabilizowane {covered.mean() * 100:.0f}% klatek\n"
                f"Skoki punktu na murawie miedzy kolejnymi probkami [m] (mediana / 95 percentyl):\n"
@@ -330,7 +236,8 @@ def main(argv=None):
 
 
 def uruchom(film, out_dir, repo, wagi_kp, wagi_linie, start_s=0.0, dl_s=0.0, fp16=True, pnl_refine=True,
-            vote_every=5, stride=1, smooth_sigma=4.0, wideo=False, partia=8, procesy_cpu=0, w_tle=False, dodatkowe=()):
+            vote_every=5, stride=1, smooth_sigma=4.0, wideo=False, partia=8, procesy_cpu=0, w_tle=False, dodatkowe=(),
+            pozycja="auto", okno_s=60.0):
     """Odpala kalibracje w osobnym procesie i przepisuje jego wyjscie na zywo (pasek postepu w Colabie).
     w_tle=True: nie czeka — zwraca stal.wspolne.proces.WTle (log w <out_dir>/kalibracja.log), .czekaj() pozniej;
     w tym czasie w notebooku moze liczyc sie detekcja (oba dzialy sa niezalezne)."""
@@ -338,7 +245,7 @@ def uruchom(film, out_dir, repo, wagi_kp, wagi_linie, start_s=0.0, dl_s=0.0, fp1
            "--weights_line", wagi_linie, "--input", str(film), "--out_dir", str(out_dir),
            "--start_s", str(start_s), "--dl_s", str(dl_s), "--vote_every", str(vote_every),
            "--stride", str(stride), "--smooth_sigma", str(smooth_sigma), "--partia", str(partia)]
-    cmd += ["--procesy_cpu", str(procesy_cpu)]
+    cmd += ["--procesy_cpu", str(procesy_cpu), "--pozycja", pozycja, "--okno_s", str(okno_s)]
     cmd += ["--fp16"] * fp16 + ["--pnl_refine"] * pnl_refine + ["--wideo"] * wideo + list(dodatkowe)
     print("$", " ".join(cmd))
     if w_tle:

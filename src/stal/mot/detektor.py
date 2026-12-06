@@ -225,7 +225,9 @@ def _partie_w_tle(wid, s, e, partia, detektor, opis, glebokosc=3):
 
     threading.Thread(target=praca, daemon=True).start()
     _partie_w_tle.czekanie = 0.0
-    pasek = tqdm(total=e - s, desc=opis, mininterval=2)
+    # smoothing=0: srednia od poczatku kawalka (domyslne wygladzanie pokazywalo np. 64 it/s przy 30 kl/s,
+    # bo partie przychodza z kolejki seriami)
+    pasek = tqdm(total=e - s, desc=opis, mininterval=2, smoothing=0)
     while True:
         t = time.time()
         x = q.get()

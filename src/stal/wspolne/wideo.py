@@ -3,23 +3,50 @@ wideo.py — jeden sposob czytania i zapisu filmu dla wszystkich dzialow (kalibr
 
 Numer klatki = numer klatki FILMU liczony od 0. Wszystkie dzialy czytaja przez Wideo.klatki(), wiec nawet
 gdyby przewijanie OpenCV przesunelo sie o klatke, przesunie sie tak samo wszedzie (kalibracja, tory i film
-dalej do siebie pasuja). Przewijanie robimy grab() od poczatku pliku, a nie CAP_PROP_POS_FRAMES: wolniejsze,
-ale klatka n to na pewno klatka n.
+dalej do siebie pasuja). Krotkie przewiniecia robimy grab(), dlugie skokiem sprawdzanym po pts (patrz nizej):
+klatka n to na pewno klatka n.
 
 Kursor: obiekt Wideo pamieta otwarty plik i pozycje. Kolejne wywolania klatki() na kolejnych kawalkach
 (detekcja co 60 s, kalibracja co 60 s) czytaja DALEJ, zamiast otwierac plik i przewijac od poczatku — wczesniej
 kawalek z 44. minuty przewijal ~79 tys. klatek, czekanie roslo z kazdym kawalkiem (1% -> 40% czasu detekcji).
 Cofniecie (f0 < pozycja) otwiera plik od nowa, chyba ze klatki sa jeszcze w buforze (bufor=N ostatnich klatek,
 np. zakladka McByte) — wtedy leca z pamieci.
+
+Skok (v3): przewiniecie o wiecej niz SKOK_OD klatek (np. proces McByte zaczynajacy od 36. minuty) idzie przez
+CAP_PROP_POS_FRAMES zamiast grab() od biezacej pozycji — grab() dekoduje kazda klatke (~4 ms przy 1080p, czyli
+~4 min do 36. minuty). Skok jest SPRAWDZANY: ladujemy na klatce f-1 i porownujemy jej znacznik czasu (pts,
+CAP_PROP_POS_MSEC) z oczekiwanym. Niezgodnosc albo film o zmiennym fps (ffprobe) = skoki wylaczone dla tego
+filmu i grab() od poczatku jak wczesniej (wynik ten sam, tylko wolniej). Wylaczenie recznie: STAL_BEZ_SKOKU=1.
 """
 
+import json
 import os
 import shutil
 import subprocess
+import warnings
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+SKOK_OD = 250          # przewiniecie o wiecej klatek -> skok zamiast grab() (skok dekoduje od klatki kluczowej)
+
+
+def _staly_fps(sciezka):
+    """True/False wedlug ffprobe (r_frame_rate == avg_frame_rate), None gdy ffprobe nie ma albo nie odpowiada."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=r_frame_rate,avg_frame_rate", "-of", "json", str(sciezka)],
+                           capture_output=True, text=True, timeout=30)
+        s = json.loads(r.stdout)["streams"][0]
+    except Exception:
+        return None
+
+    def ulamek(x):
+        a, _, b = str(x).partition("/")
+        return float(a) / float(b or 1) if float(b or 1) else 0.0
+    r_, avg = ulamek(s.get("r_frame_rate", "0")), ulamek(s.get("avg_frame_rate", "0"))
+    return bool(r_ > 0 and avg > 0 and abs(r_ - avg) / r_ < 1e-3)
 
 
 class Wideo:
@@ -31,10 +58,13 @@ class Wideo:
         self.W, self.H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self.fps = float(cap.get(cv2.CAP_PROP_FPS)) or 25.0
         self.n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self._ms0 = cap.get(cv2.CAP_PROP_POS_MSEC) if cap.grab() else None   # pts klatki 0 (punkt odniesienia)
         cap.release()
         self._cap, self._pos = None, 0                 # kursor: nastepna klatka do odczytu
         from collections import deque
         self._bufor = deque(maxlen=bufor) if bufor else None
+        self._skoki = None if os.environ.get("STAL_BEZ_SKOKU") != "1" and self._ms0 is not None else False
+        self.skokow = 0                                # ile udanych skokow (do testow i diagnozy)
 
     def zakres(self, start_s=0.0, dl_s=0.0):
         """Sekundy -> klatki [f0, f1). dl_s = 0 albo None: do konca filmu."""
@@ -54,6 +84,32 @@ class Wideo:
             self._cap.release()
         self._cap, self._pos = None, 0
 
+    def _wylacz_skoki(self, powod):
+        self._skoki = False
+        warnings.warn(f"Wideo {Path(self.sciezka).name}: skoki wylaczone ({powod}) — przewijanie grab() od poczatku")
+
+    def _skocz(self, f):
+        """Kursor na klatke f bez dekodowania wszystkiego przed nia. True = kursor stoi na f (sprawdzone po pts),
+        False = skok nieudany, plik otwarty od nowa (kursor na 0), dalej zwykle grab()."""
+        if self._skoki is None:
+            staly = _staly_fps(self.sciezka)
+            if staly is False:
+                self._wylacz_skoki("zmienny fps")
+                return False
+            self._skoki = True
+        g = f - 1                                         # ladujemy na f-1 i ja zuzywamy na sprawdzenie
+        if self._cap is None:
+            self._otworz()
+        ok = self._cap.set(cv2.CAP_PROP_POS_FRAMES, g) and self._cap.grab()
+        jest = round((self._cap.get(cv2.CAP_PROP_POS_MSEC) - self._ms0) * self.fps / 1000.0) if ok else None
+        if jest != g:
+            self._wylacz_skoki(f"skok na klatke {g} wyladowal na {jest}")
+            self._otworz()
+            return False
+        self._pos = f
+        self.skokow += 1
+        return True
+
     def klatki(self, f0, f1, krok=1):
         """Generator (f, klatka BGR) dla f w [f0, f1) co `krok` (krok liczony od f0). Pominiete klatki: tylko grab().
         Czyta dalej od miejsca, gdzie skonczyl poprzedni odczyt; cofniecie = bufor albo plik od poczatku."""
@@ -68,6 +124,8 @@ class Wideo:
             f = self._pos
         elif self._cap is None or f0 < self._pos:
             self._otworz()
+        if f - self._pos > SKOK_OD and self._skoki is not False:
+            self._skocz(f)
         while self._pos < f:                              # przewiniecie do f (od biezacej pozycji)
             if not self._cap.grab():
                 return

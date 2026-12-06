@@ -9,7 +9,7 @@ from pathlib import Path
 MD, KOD = "markdown", "code"
 
 KOMORKI = [
-    (MD, """# Stal v2: kalibracja (PnLCalib) → zawodnicy (McByte, maski + isolated) → film z minimapą
+    (MD, """# Stal v3: kalibracja (PnLCalib) → zawodnicy (McByte, maski + isolated) → film z minimapą
 
 **Runtime → Change runtime type → GPU** (A100/L4 najlepiej; T4 działa wolniej). Potem *Runtime → Run all*.
 
@@ -41,6 +41,8 @@ KAL_STRIDE     = 1      # 2 = sieć na co 2. klatce (2x szybciej, interpolacja P
 KAL_PARTIA     = 8      # ile klatek naraz przez sieć (1 = jak w starym notatniku; A100/L4: 8-16, T4: 4-8)
 KAL_WIDEO      = False  # True = dodatkowo kontrola_kalibracji.mp4 (czerwone surowe / cyjan stabilizowane)
 KAL_RAZEM_Z_DETEKCJA = 'auto'   # kalibracja w tle, gdy liczy się detekcja (niezależne działy); 'auto' = gdy GPU >= 30 GB
+KAL_POZYCJA    = 'auto' # kamera (dron) dryfuje: 'auto' = pozycja w oknach 60 s, gdy odchodzi > 0.5 m od jednej;
+                        # 'stala' = jedna pozycja (jak v2); 'okna' = zawsze w oknach. Tabela: kalibracja/pozycja_okna.csv
 
 # MOT
 MCBYTE_WARIANT = 'maski_isolated'   # 'maski_isolated' (domyślny, wygrał test) | 'maski' | 'bez_masek' (10x szybszy)
@@ -59,7 +61,7 @@ PILKA_CSV = None    # opcjonalnie tor piłki (frame, cx, cy, x_m, y_m), np. '<wy
 
 NADPISZ = False     # True = licz dział od nowa, mimo że wynik już jest
 
-REPO, GALAZ = 'aquaqamelob/stal', 'v2'"""),
+REPO, GALAZ = 'aquaqamelob/stal', 'v3'"""),
 
     (KOD, """#@title 2. Dysk, GPU, kod `stal` z GitHuba, pakiety
 from google.colab import drive
@@ -87,6 +89,9 @@ for m in [m for m in sys.modules if m == 'stal' or m.startswith('stal.')]:
     del sys.modules[m]                 # świeży kod po aktualizacji gałęzi
 importlib.invalidate_caches()
 
+from stal import wersja
+WERSJA = wersja()
+print('kod:', WERSJA)                 # commit + biblioteki: który kod dał który log
 from stal.wspolne.wideo import Wideo, kopia_lokalna
 from stal.wspolne.foldery import Foldery
 SRC = kopia_lokalna(FILM)              # odczyt z Dysku jest kilka razy wolniejszy
@@ -117,7 +122,8 @@ if ROBIC['kalibracja'] and (NADPISZ or not CALIB.exists()):
     razem = ROBIC['mot'] and (KAL_RAZEM_Z_DETEKCJA is True or (KAL_RAZEM_Z_DETEKCJA == 'auto' and gb >= 30))
     repo, w_kp, w_l = przygotuj('/content/PnLCalib', f'{WAGI}/pnlcalib')
     KAL_W_TLE = uruchom(SRC, FOL.kalibracja, repo, w_kp, w_l, start_s=START_S, dl_s=DL_S, fp16=True, pnl_refine=True,
-                        vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO, partia=KAL_PARTIA, w_tle=razem)
+                        vote_every=KAL_VOTE_EVERY, stride=KAL_STRIDE, wideo=KAL_WIDEO, partia=KAL_PARTIA, w_tle=razem,
+                        pozycja=KAL_POZYCJA)
     if razem:
         print('kalibracja liczy się w tle — wynik po detekcji (komórka 4)')
     elif POPRZ.exists():

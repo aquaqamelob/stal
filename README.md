@@ -1,10 +1,10 @@
-# stal — analiza meczu Stali Rzeszów (gałąź v2)
+# stal — analiza meczu Stali Rzeszów (gałąź v3)
 
 Jeden pakiet `stal`, **każdy dział w osobnym folderze** (kod w `src/stal/<dział>/`, wyniki w `<film>/<dział>/` na Dysku):
 
 | dział | folder | co robi | wynik |
 |---|---|---|---|
-| kalibracja | `src/stal/kalibracja/` | PnLCalib + stabilizacja PTZ (kamera stoi, obraca się i zoomuje) | `calib.npz` — homografia na każdą klatkę |
+| kalibracja | `src/stal/kalibracja/` | PnLCalib + stabilizacja PTZ (obrót i zoom na klatkę; pozycja jedna albo wolnozmienna dla drona) | `calib.npz` — homografia na każdą klatkę |
 | zawodnicy | `src/stal/mot/` | YOLOX-X SportsMOT + **McByte z maskami SAM/Cutie + isolated**, w kawałkach ze wznawianiem | `tory.txt` (MOT) |
 | drużyny | `src/stal/druzyny/` | drużyny po kolorze: A / B / inny (sędziowie, liniowi, bramkarze) — kod kolegi (SteelVision) | `MOT_with_team.txt`, `ocena/` |
 | tożsamości | `src/stal/tozsamosci/` | sklejanie przerwanych torów w tożsamości (gid) — kod kolegi | `druzyny/tozsamosci/MOT_with_gid.txt` |
@@ -14,11 +14,35 @@ Jeden pakiet `stal`, **każdy dział w osobnym folderze** (kod w `src/stal/<dzia
 
 Kod żyje w pakiecie, notebooki tylko go instalują (pip z gita) i wywołują.
 
+## v3 — tylko poprawki (względem v2)
+
+Z pełnej połowy (45 min, A100) i przeglądu kodu; nowych funkcji brak.
+- **Wersja w logach**: notatnik drukuje `stal.wersja()` (commit + wersje bibliotek); jest też w `tory_info.json`
+  i `kalibracja/summary.txt` — wiadomo, który kod dał który wynik.
+- **Przewijanie filmu skokiem**: `Wideo` przy przewinięciu o > 250 klatek skacze (`CAP_PROP_POS_FRAMES`) zamiast
+  dekodować `grab()` każdą klatkę; skok sprawdzany po znaczniku czasu klatki, niezgodność albo zmienny fps =
+  powrót do `grab()` (ten sam wynik). Dotyczy głównie procesów McByte w trybie równoległym: proces od 36. minuty
+  tracił ~4.4 min na przewijanie. Bit w bit te same klatki (`tests/test_wideo.py`). Wyłączenie: `STAL_BEZ_SKOKU=1`.
+- **Kalibracja — pozycja kamery (dron)**: `KAL_POZYCJA = 'auto'` liczy pozycję w oknach 60 s (start z mediany
+  surowych pozycji PnLCalib) i używa jej, gdy kamera odchodzi > 0.5 m od jednej pozycji **i** błąd dopasowania
+  klatek spada o ≥ 5%; inaczej jedna pozycja jak w v2. Tabela: `kalibracja/pozycja_okna.csv`. Na syntetycznym
+  dronie (dryf 2.3 m / 10 min) błąd na murawie 0.10 → 0.02 m; 1 m błędu pozycji to przy 1080p do ~15–27 px
+  przy bliższej linii bocznej (`tests/test_kalibracja_ptz.py`). Na prawdziwym meczu niesprawdzone.
+- **Kalibracja — ogniskowa ≤ 0 / NaN** z surowej kalibracji odrzucana (wcześniej `RuntimeWarning` w `log` i cicho
+  zepsute starty dopasowania).
+- **Teleporty** (`stal.mot.diagnoza`): mediana pozycji 0.2 s przed vs po, skok > 1 m + 9 m/s · odstęp. Stara miara
+  (`teleporty_v2`, 12 m/s na 3 klatkach) liczyła głównie drgania: 729 „zdarzeń” na syntetycznych torach bez
+  żadnej zamiany, nowa 0; 10 zamian ID = 20 zdarzeń (`tests/test_diagnoza.py`). Zamian z sąsiadem bliżej
+  niż ~3 m nie widzi.
+- **Drobne**: procesy kalibracji CPU maks. 4 (8 było zajętych w 3–15%), pasek detekcji bez wygładzania
+  (pokazywał 64 it/s przy 30 kl/s).
+
 ## Uruchomienie (Colab)
 
 1. Colab → klucz (*Secrets*) → `GITHUB_TOKEN` = token GitHuba z dostępem do odczytu tego repo
    (fine-grained, *Contents: Read-only*), włącz „Notebook access”.
-2. Otwórz **`notebooks/stal_v2.ipynb`** (Colab → File → Open notebook → GitHub → gałąź `v2`),
+2. Otwórz **`notebooks/stal_v2.ipynb`** (Colab → File → Open notebook → GitHub → gałąź `v3`; nazwa pliku
+   została z v2, notatnik instaluje kod z `v3`),
    Runtime → GPU, *Run all*. Ustawienia w komórce 1 (film, fragment `START_S`/`DL_S`, które działy liczyć).
 3. Wyniki: `MyDrive/stal/wyniki/<film>[_od<start>s_<dł>s]/{kalibracja,mot,film}/`.
 
@@ -74,7 +98,7 @@ sprawdź `porownaj` przed zmianą `KAWALEK_MIN`.
 `chdir` jako `model`/`utils`), `uruchom()` przepisuje jego wyjście na żywo.
 
 Etap 1 (sieć + surowa kalibracja, ~99% czasu) to potok (`potok.py`): wątek czytnika klatek, sieć w partiach
-po `KAL_PARTIA` klatek na GPU, kalibracja w **puli procesów CPU** (rdzenie − 2, maks. 8). Procesy, nie wątek:
+po `KAL_PARTIA` klatek na GPU, kalibracja w **puli procesów CPU** (rdzenie − 2, maks. 4). Procesy, nie wątek:
 wątek kalibracji trzymał GIL i sieć nie nadążała wysyłać pracy na GPU (A100: 23 kl/s przy GPU 62%). PnLCalib
 liczy każdą klatkę od zera, więc podział na procesy daje bit w bit ten sam wynik (sprawdzone: 3 klatki
 z odtworzoną kamerą, różna kolejność i procesy). Na karcie z ≥ 30 GB kalibracja idzie w tle razem z detekcją
