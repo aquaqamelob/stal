@@ -270,9 +270,10 @@ def _plik_kawalka(kat, wariant, s, e):
     return kat / f"k_{wariant}_{s:07d}_{e:07d}.txt"
 
 
-def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True, nazwa=None, cutie=None):
-    """Jeden kawalek: McByte na [a, e) (a = s - zakladka), zapis wierszy + czasow (json obok)."""
-    wid = Wideo(film)
+def policz_kawalek(film, det, a, s, e, wariant, device, kat, pasek=True, nazwa=None, cutie=None, wid=None):
+    """Jeden kawalek: McByte na [a, e) (a = s - zakladka), zapis wierszy + czasow (json obok).
+    wid: wspolny Wideo z buforem na zakladke (po kolei: kolejny kawalek czyta dalej, bez przewijania od zera)."""
+    wid = wid or Wideo(film)
     W, cz = _sledz_kawalek(wid, det, a, e, wariant, device, pasek, cutie)
     p = _plik_kawalka(Path(kat), nazwa or wariant, s, e)
     zapisz_mot(p, W)
@@ -333,8 +334,9 @@ def sledz(film, det, f0, f1, out_dir, wariant="maski_isolated", kawalek_s=120, z
     if zadania and rownolegle > 1 and len(zadania) > 1:
         _rownolegle(film, det, zadania, wariant, device, kat, rownolegle, nazwa, cutie)
     else:
+        wid_b = Wideo(film, bufor=Z + 1)                 # zakladka nastepnego kawalka z pamieci
         for a, s, e in zadania:
-            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat, nazwa=nazwa, cutie=cutie)
+            cz = policz_kawalek(film, det, a, s, e, wariant, device, kat, nazwa=nazwa, cutie=cutie, wid=wid_b)
             print(f"[McByte] kawalek {s}-{e}: {opisz_czasy(cz)}")
             try:
                 import torch

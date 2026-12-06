@@ -61,8 +61,10 @@ sprawdź `porownaj` przed zmianą `KAWALEK_MIN`.
   przyjmuje numer klatki filmu i sama odejmuje przesunięcie (kalibracja z fragmentu pasuje do torów z całego filmu).
 - `tory.txt`: `frame,id,x,y,w,h,score,-1,-1,-1`, `frame` = klatka filmu od 0 (**nie** od 1 jak w MOTChallenge
   i nie od początku fragmentu). Opis w `tory_info.json`.
-- Wszystkie działy czytają film przez `stal.wspolne.wideo.Wideo.klatki()` (przewijanie `grab()` od początku),
-  więc klatka *n* jest tą samą klatką w kalibracji, MOT i filmie.
+- Wszystkie działy czytają film przez `stal.wspolne.wideo.Wideo.klatki()` (przewijanie `grab()`, nie skok
+  `CAP_PROP_POS_FRAMES`), więc klatka *n* jest tą samą klatką w kalibracji, MOT i filmie. Obiekt `Wideo` pamięta
+  pozycję: kolejne kawałki czytają dalej zamiast przewijać od początku (wcześniej czekanie detekcji rosło z każdym
+  kawałkiem: 1% -> 40% na 10. minucie), a zakładka kawałków McByte idzie z bufora w pamięci.
 
 ## Kalibracja (`stal.kalibracja`)
 
