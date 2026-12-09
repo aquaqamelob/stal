@@ -24,15 +24,17 @@ DLUGOSC, SZEROKOSC = 105.0, 68.0
 
 
 class Homografia:
-    def __init__(self, sciezka=None, H=None, valid=None, skala=(1.0, 1.0), start_frame=0):
+    def __init__(self, sciezka=None, H=None, valid=None, skala=(1.0, 1.0), start_frame=0, k1=0.0):
         if sciezka is not None:
             c = np.load(sciezka)
             H, valid = c["H_img_from_pitch"].astype(np.float64), c["valid"].astype(bool)
             self.fps = float(c["fps"]) if "fps" in c else None
             self.wh = (int(c["width"]), int(c["height"])) if "width" in c else None
             start_frame = int(c["start_frame"]) if "start_frame" in c else 0
+            k1 = float(c["k1"]) if "k1" in c.files else 0.0        # v4: dystorsja obiektywu (brak = 0)
         else:
             self.fps, self.wh = None, None
+        self.k1 = float(k1)
         self.f0 = int(start_frame)
         H = np.array(H, np.float64)
         valid = np.asarray(valid, bool) & np.isfinite(H).all(axis=(1, 2))
@@ -40,18 +42,27 @@ class Homografia:
             S = np.diag([skala[0], skala[1], 1.0])
             H = S @ H
         self.H, self.valid, self.N = H, valid, len(H)
+        self.ustaw_dystorsje(*(self.wh or (1920, 1080)))
         self.Hinv = np.full_like(H, np.nan)
         if valid.any():
             self.Hinv[valid] = np.linalg.inv(H[valid])
+
+    def ustaw_dystorsje(self, W, H):
+        """Homografia v4 dziala w obrazie wyprostowanym; dys przelicza punkty klatki <-> wyprostowane."""
+        from .dystorsja import Dystorsja
+        self.dys = Dystorsja(self.k1, W, H)
 
     @classmethod
     def dla_filmu(cls, sciezka, W, H):
         h = cls(sciezka)
         if h.wh and h.wh != (W, H):
             print(f"[homografia] kalibracja {h.wh}, film {(W, H)} — skaluje homografie")
-            n = cls(sciezka=None, H=h.H, valid=h.valid, skala=(W / h.wh[0], H / h.wh[1]), start_frame=h.f0)
+            n = cls(sciezka=None, H=h.H, valid=h.valid, skala=(W / h.wh[0], H / h.wh[1]), start_frame=h.f0, k1=h.k1)
             n.fps, n.wh = h.fps, (W, H)
+            n.ustaw_dystorsje(W, H)
             return n
+        if not h.wh:
+            h.ustaw_dystorsje(W, H)
         return h
 
     @property
@@ -88,11 +99,11 @@ class Homografia:
         return out
 
     def img2pitch(self, f, uv):
-        """Piksele -> metry na murawie (NaN gdy brak kalibracji w klatce f)."""
-        return self._zastosuj(self.Hinv, f, uv)
+        """Piksele -> metry na murawie (NaN gdy brak kalibracji w klatce f). Z dystorsja (v4): najpierw wyprostuj."""
+        return self._zastosuj(self.Hinv, f, self.dys.wyprostuj(np.asarray(uv, np.float64).reshape(-1, 2)))
 
     def pitch2img(self, f, xy):
-        return self._zastosuj(self.H, f, xy)
+        return self.dys.znieksztalc(self._zastosuj(self.H, f, xy))
 
     def przenies(self, f_z, f_do, uv):
         """Punkt obrazu z klatki f_z do klatki f_do (kompensacja ruchu kamery przez murawe)."""

@@ -51,10 +51,17 @@ def odrzut(Hinv, uv):
         return q[:, :2] / w[:, None], w
 
 
-def rysuj_linie(img, Hm, S=None, kolor=(255, 255, 0), grubosc=2):
-    """Linie boiska z kalibracji na klatce (czy homografia siedzi na murawie)."""
+def rysuj_linie(img, Hm, S=None, kolor=(255, 255, 0), grubosc=2, dys=None):
+    """Linie boiska z kalibracji na klatce (czy homografia siedzi na murawie).
+    dys: Dystorsja (v4) — linie zageszczane i znieksztalcane jak w obiektywie (proste przy brzegu sie wyginaja)."""
     S = linie_boiska() if S is None else S
+    if dys is not None and not dys.zero:
+        t = np.linspace(0, 1, 9)[:, None]
+        S = np.concatenate([np.stack([a + t[:-1] * (b - a), a + t[1:] * (b - a)], 1) for a, b in S])
     uv, w = rzut(Hm, S.reshape(-1, 2))
+    if dys is not None and not dys.zero:
+        w = np.where(dys.w_zakresie(np.nan_to_num(uv, nan=1e9)), w, -1.0)   # daleko poza kadrem: nie rysuj
+        uv = dys.znieksztalc(uv)
     uv, w = uv.reshape(-1, 2, 2), w.reshape(-1, 2)
     lim = 4 * max(img.shape[:2])
     ok = (w > 0).all(1) & np.isfinite(uv).all((1, 2)) & (np.abs(uv) < lim).all((1, 2))

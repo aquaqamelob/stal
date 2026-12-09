@@ -120,13 +120,13 @@ def renderuj(film, calib, tory, out, start_s=0.0, dl_s=0.0, pilka=None, linie=Tr
             mm = mini.nowa() if minimapa else None
 
             if Hm is not None and linie:
-                rysuj_linie(fr, Hm, S, (255, 255, 0), 2)
+                rysuj_linie(fr, Hm, S, (255, 255, 0), 2, dys=hom.dys)
             if Hinv is not None and minimapa:
                 mini.pole_widzenia(mm, Hinv)
 
             # zawodnicy: stopy (dol-srodek ramki) -> murawa
             if len(rows) and Hinv is not None:
-                xy, w = odrzut(Hinv, np.c_[rows[:, 1] + rows[:, 3] / 2, rows[:, 2] + rows[:, 4]])
+                xy, w = odrzut(Hinv, hom.dys.wyprostuj(np.c_[rows[:, 1] + rows[:, 3] / 2, rows[:, 2] + rows[:, 4]]))
                 przed = np.sign(w) == mini.wznak
             else:
                 xy, przed = np.full((len(rows), 2), np.nan), np.zeros(len(rows), bool)
